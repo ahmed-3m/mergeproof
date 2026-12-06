@@ -15,9 +15,9 @@
   <img src="https://img.shields.io/badge/gate-LLM--free-58a6ff" alt="the gate never calls an LLM">
 </p>
 
-**mergeproof decides whether a pull request written by an AI agent is safe to merge without a human.**
+**mergeproof checks AI-written pull requests against configured deterministic merge requirements without calling an LLM — passing those checks does not guarantee defect-free code.**
 
-It uses plain, deterministic code. It never calls an LLM, so the agent being judged cannot talk its way past it.
+Because the gate uses plain, deterministic code instead of an LLM, the agent being judged cannot talk its way past it. Try the [interactive playground](https://ahmed-3m.github.io/?view=full#mergeproof-playground) or read the [guardrails blog post](https://ahmed-3m.github.io/blog/deterministic-guardrails-for-llm-and-agent-systems/).
 
 ## At a glance
 
@@ -25,7 +25,7 @@ It uses plain, deterministic code. It never calls an LLM, so the agent being jud
 - **Kinds:** feature, bugfix, refactor, docs, deps. The kind comes from the changed paths only.
 - **Safe by default:** new installs run in `shadow` mode (report only, merge nothing).
 - **Trust is earned:** per kind, per agent and model, from past outcomes. A revert takes it away.
-- **Zero dependencies.** Node.js >= 18.17. MIT. Status: v0.3.0.
+- **Zero dependencies.** Node.js >= 18.17. MIT. Status: v1.0.0.
 
 ## How it works
 
@@ -77,7 +77,7 @@ npx @ahmed-3m/mergeproof init --model <model> --bot-login <bot>
 Check one PR by hand:
 
 ```bash
-npx @ahmed-3m/mergeproof check https://github.com/you/repo/pull/42 --agent claude-code --model glm-5.2 --issue 17
+npx @ahmed-3m/mergeproof check https://github.com/you/repo/pull/42 --agent claude-code --model glm-5.4 --issue 17
 ```
 
 ```text
@@ -156,7 +156,7 @@ Variables, secrets and harness caveats: [templates/README.md](templates/README.m
 ## This repo gates itself
 
 - Runs in `enforce` mode on its own agent PRs.
-- Agents: `ahmed-3m` (Claude Code, claude-opus-5-5) and `mergeproof-bot` (Claude Code, claude-sonnet-5-5), each with its own trust bucket.
+- Agents: `ahmed-3m` (Claude Code, claude-opus-5-5) and `mergeproof-bot` (Gemini CLI, gemini-3-flash-preview), each with its own trust bucket.
 - The gate runs the action pinned to a commit on `main`, never the PR's code.
 
 ## Development
@@ -179,7 +179,7 @@ npm run demo        # see demo/README.md
 | [benchmarks/specs.md](benchmarks/specs.md) | Pre-registered gate scenarios |
 | [docs/releasing.md](docs/releasing.md), [CHANGELOG.md](CHANGELOG.md) | Releases |
 
-Out of scope for v1, planned for v2: a GitHub App, a hosted service and a dashboard.
+Planned for v2: a GitHub App, a hosted service and a dashboard.
 
 ## License
 
@@ -187,4 +187,4 @@ MIT © ahmed-3m
 
 ---
 
-**By Ahmed Mohammed** — AI/ML engineer, Linz · [Portfolio](https://ahmed-3m.github.io) · [LinkedIn](https://www.linkedin.com/in/ahmed-3m/)
+**By Ahmed Mohammed** — AI/ML engineer, Linz · [Portfolio](https://ahmed-3m.github.io) · [Playground](https://ahmed-3m.github.io/?view=full#mergeproof-playground) · [Blog](https://ahmed-3m.github.io/blog/deterministic-guardrails-for-llm-and-agent-systems/) · [LinkedIn](https://www.linkedin.com/in/ahmed-3m/)
