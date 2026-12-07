@@ -277,6 +277,43 @@ test('a missing verdict directory still records landing', async () => {
   assert.equal(readFileSync(`${file}.landing`, 'utf8'), 'no\n');
 });
 
+test('a fork --json report does not invent a proof reason', async () => {
+  const { repo, headSha } = setup(BUGFIX, 'fix: mul by 3');
+  const out = [];
+  await runCheck(
+    [URL, '--prove-outsider', '--json', '--verdict-out', join(repo.dir, 'verdict.json')],
+    deps(repo, fakeGh({ headSha, isFork: true }), out, []),
+  );
+  const body = JSON.parse(out[0]);
+  assert.equal(body.proven, false);
+  assert.deepEqual(body.reasons, []);
+  assert.match(body.notes.map((n) => n.text).join('\n'), /fork/);
+});
+
+test('an off gate --json report does not invent a proof reason', async () => {
+  const { repo, headSha } = setup(BUGFIX, 'fix: mul by 3');
+  repo.write({
+    '.mergeproof.json': JSON.stringify({
+      mode: 'off',
+      testCommand: 'node --test',
+      testFileCommand: 'node --test',
+      agents: { logins: ['agent-bot'], branchPrefixes: ['agent/'] },
+    }),
+  });
+  repo.commit('chore: turn mergeproof off');
+  const out = [];
+  const runs = [];
+  await runCheck(
+    [URL, '--prove-outsider', '--json', '--verdict-out', join(repo.dir, 'verdict.json')],
+    deps(repo, fakeGh({ headSha }), out, runs),
+  );
+  const body = JSON.parse(out[0]);
+  assert.equal(body.proven, false);
+  assert.deepEqual(body.reasons, []);
+  assert.match(body.notes.map((n) => n.text).join('\n'), /off/);
+  assert.equal(runs.length, 0);
+});
+
 test('the automatic workflow passes --prove-outsider and dispatch does not', () => {
   const text = readFileSync(resolve('templates/workflows/mergeproof-pr.yml'), 'utf8');
   assert.match(text, /prove_outsider="--prove-outsider"/);

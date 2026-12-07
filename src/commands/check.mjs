@@ -386,6 +386,9 @@ function outsiderVerdict(result) {
 
 function outsiderFields(result) {
   if (outsiderHeld(result)) return { proven: true, reasons: [] };
+  // A fork or an off gate never called evaluate. The identity note is already
+  // on the verdict. reasons stays empty, the same as a proof that did not run.
+  if (!result.proof && !(result.tamperNotes?.length > 0)) return { proven: false, reasons: [] };
   const notes = outsiderVerdict(result).notes.filter((n) => n.ok === false).map((n) => n.text);
   return { proven: false, reasons: notes.slice(0, MAX_NOTES) };
 }
