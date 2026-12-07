@@ -24,6 +24,7 @@ Because the gate uses plain, deterministic code instead of an LLM, the agent bei
 - **Verdicts:** `MERGE` (exit 0), `RETRY` (exit 3), `HUMAN` (exit 4). Usage error: 2. Other error: 1.
 - **Kinds:** feature, bugfix, refactor, docs, deps. The kind comes from the changed paths only.
 - **Safe by default:** new installs run in `shadow` mode (report only, merge nothing).
+- **Every same-repo pull request can be proved.** The automatic gate runs the proof for an author who is not an agent and does not merge them. A fork is not proved: the workflow that runs the proof is the default branch's copy, and GitHub does not attach a fork pull request to that run. Only an in-repo agent whose proof held, in `enforce`, with trust for that kind, is merged.
 - **Trust is earned:** per kind, per agent and model, from past outcomes. A revert takes it away.
 - **Zero dependencies.** Node.js >= 18.17. MIT. Status: v1.0.0.
 
