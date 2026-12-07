@@ -167,8 +167,23 @@ test('detect derives testFileCommand from the runner the test command names', as
     [{ scripts: { test: 'vitest' } }, undefined, 'npx vitest run'],
     [{ scripts: { test: 'mocha "test/**/*.js"' } }, undefined, 'npx mocha'],
     [{ scripts: { test: 'cross-env NODE_ENV=test ./node_modules/.bin/jest' } }, undefined, 'npx jest'],
+    // A Node option whose value is a separate argument does not hide --test,
+    // even when jest is the only recognized dependency.
+    [{ scripts: { test: 'node --require ./test/setup.cjs --test' }, devDependencies: { jest: '^30' } }, undefined, 'node --test'],
+    [{ scripts: { test: 'node --test-reporter spec --require ./setup.cjs --test' } }, undefined, 'node --test'],
+    [{ scripts: { test: 'node --experimental-vm-modules ./node_modules/.bin/jest' } }, undefined, 'npx jest'],
+    // A runner name is the program, not an argument. The script `npm run` points at is still read.
+    [{ scripts: { test: 'echo jest && npm run unit', unit: 'node --test' }, devDependencies: { jest: '^30' } }, undefined, 'node --test'],
     // npm run <script> is followed into package.json scripts.
     [{ scripts: { test: 'npm run test:unit', 'test:unit': 'vitest run' } }, undefined, 'npx vitest run'],
+    // Extra arguments, a flag before the script name, and a cross-env prefix still name the script.
+    [{ scripts: { test: 'vitest run' } }, 'npm test -- --coverage', 'npx vitest run'],
+    [{ scripts: { test: 'vitest run' } }, 'npm run --silent test', 'npx vitest run'],
+    [{ scripts: { test: 'vitest run' } }, 'npm --silent test', 'npx vitest run'],
+    [{ scripts: { test: 'vitest run' } }, 'pnpm --filter app test', 'npx vitest run'],
+    [{ scripts: { test: 'vitest run' } }, 'cross-env CI=1 npm test', 'npx vitest run'],
+    [{ scripts: { test: 'pnpm run --silent test:unit', 'test:unit': 'mocha' } }, undefined, 'npx mocha'],
+    [{ scripts: { test: 'yarn jest' } }, undefined, 'npx jest'],
     // --test-command is read the same way (the gap: --test-command pytest kept node --test).
     [{ scripts: { test: 'node --test' } }, 'python -m pytest', 'python -m pytest -q'],
     [{ scripts: { test: 'node --test' } }, 'pytest tests/', 'python -m pytest -q'],
@@ -210,6 +225,35 @@ test('an unknown or ambiguous runner keeps node --test and says to pass --test-f
   }
 });
 
+test('the testFileCommand note names the command or the dependencies, whichever was used', async () => {
+  const fromCommand = makeRepo({
+    'package.json': pkgWith({ scripts: { test: 'jest --coverage' } }),
+    '.github/workflows/ci.yml': ci('CI', 'pull_request'),
+  });
+  const fromDeps = makeRepo({
+    'package.json': pkgWith({ scripts: { test: './scripts/test.sh' }, devDependencies: { jest: '1' } }),
+    '.github/workflows/ci.yml': ci('CI', 'pull_request'),
+  });
+  const hidden = makeRepo({
+    'package.json': pkgWith({ scripts: { test: 'node --require ./test/setup.cjs --test' }, devDependencies: { jest: '1' } }),
+    '.github/workflows/ci.yml': ci('CI', 'pull_request'),
+  });
+  try {
+    const command = detect(fromCommand.dir, detectDeps(fromCommand, { model: 'm', botLogin: 'bot' }));
+    assert.match(command.notes.join('\n'), /jest found in the test command/);
+    const deps = detect(fromDeps.dir, detectDeps(fromDeps, { model: 'm', botLogin: 'bot' }));
+    assert.match(deps.notes.join('\n'), /jest found in package\.json dependencies/);
+    assert.doesNotMatch(deps.notes.join('\n'), /found in the test command/);
+    const nodeTest = detect(hidden.dir, detectDeps(hidden, { model: 'm', botLogin: 'bot' }));
+    assert.equal(nodeTest.testFileCommand, 'node --test');
+    assert.equal(nodeTest.notes.some((n) => /jest/.test(n)), false);
+  } finally {
+    fromCommand.cleanup();
+    fromDeps.cleanup();
+    hidden.cleanup();
+  }
+});
+
 test('--test-file-command overrides detection; an empty one is a usage error', async () => {
   const repo = makeRepo({ 'package.json': pkgWith({ scripts: { test: 'jest' } }), '.github/workflows/ci.yml': ci('CI', 'pull_request') });
   try {
@@ -232,6 +276,22 @@ test('a repo with nothing to install and a pytest suite gets notes for the insta
     // With a real install command the install note goes away.
     const withInstall = detect(repo.dir, detectDeps(repo, { model: 'm', botLogin: 'bot', testCommand: 'python -m pytest', installCommand: 'pip install -e .' }));
     assert.ok(!withInstall.notes.some((n) => /installs nothing/.test(n)));
+    // An explicit "install nothing" is the caller's choice, not a missing file.
+    const explicit = detect(repo.dir, detectDeps(repo, { model: 'm', botLogin: 'bot', testCommand: 'python -m pytest', installCommand: ':' }));
+    assert.equal(explicit.installCommand, ':');
+    assert.ok(!explicit.notes.some((n) => /no package.json or lockfile found/.test(n)));
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test('a lockfile init cannot install from is named, instead of claiming no lockfile exists', async () => {
+  const repo = makeRepo({ 'Cargo.lock': '', '.github/workflows/ci.yml': ci('CI', 'pull_request') });
+  try {
+    const d = detect(repo.dir, detectDeps(repo, { model: 'm', botLogin: 'bot', testCommand: 'cargo test' }));
+    assert.equal(d.installCommand, ':');
+    assert.ok(d.notes.some((n) => /found Cargo\.lock, which init does not install from/.test(n)), JSON.stringify(d.notes));
+    assert.ok(!d.notes.some((n) => /no package.json or lockfile found/.test(n)));
   } finally {
     repo.cleanup();
   }
