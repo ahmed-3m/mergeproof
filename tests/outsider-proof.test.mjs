@@ -196,10 +196,26 @@ test('an edited existing test is tamper and writes no verdict file', async () =>
   assert.match(out.join('\n'), /HUMAN/);
 });
 
+test('an agent pull request still writes a verdict file when --prove-outsider is set', async () => {
+  const { repo, headSha } = setup(BUGFIX, 'fix: mul by 3');
+  const out = [];
+  const runs = [];
+  const file = join(repo.dir, 'verdict.json');
+  const code = await runCheck(
+    [URL, '--prove-outsider', '--test-user', 'mergeproof-tests', '--verdict-out', file, '--agent', 'claude-code', '--model', 'glm-5.2'],
+    deps(repo, fakeGh({ headSha, author: 'agent-bot' }), out, runs),
+  );
+  assert.notEqual(code, 1);
+  assert.equal(existsSync(file), true);
+  assert.equal(readFileSync(`${file}.landing`, 'utf8'), 'yes\n');
+  assert.ok(runs.length > 0);
+});
+
 test('the automatic workflow passes --prove-outsider and dispatch does not', () => {
   const text = readFileSync(resolve('templates/workflows/mergeproof-pr.yml'), 'utf8');
   assert.match(text, /prove_outsider="--prove-outsider"/);
-  assert.match(text, /needs\.gate\.outputs\.landing == 'yes'/);
+  assert.match(text, /landing: \$\{\{ steps\.gate\.outputs\.landing \}\}/);
+  assert.match(text, /needs\.gate\.outputs\.landing != 'no'/);
   assert.doesNotMatch(text, /^ {2}pull_request:/m);
   const dispatchBranch = text.split('if [ "$EVENT_NAME" = "workflow_dispatch" ]; then')[1].split('else')[0];
   assert.doesNotMatch(dispatchBranch, /prove_outsider="--prove-outsider"/);
