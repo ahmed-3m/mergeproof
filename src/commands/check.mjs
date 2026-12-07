@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { existsSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { parseFlags } from '../args.mjs';
 import { UsageError } from '../errors.mjs';
@@ -173,7 +173,7 @@ function proofFields(proof) {
 //   loadConfig → classifyKind → detectTampering → proveChange → decide
 //   → (enforce mode) merge with trailer → appendOutcome to the ledger
 export async function runCheck(argv, deps = defaultDeps) {
-  const { positionals, flags } = parseFlags(argv, ['local', 'dry-run', 'json'], ['base', 'agent', 'model', 'skill', 'attempt', 'issue', 'ledger', 'verdict-out', 'head', 'test-user']);
+  const { positionals, flags } = parseFlags(argv, ['local', 'dry-run', 'json', 'prove-outsider'], ['base', 'agent', 'model', 'skill', 'attempt', 'issue', 'ledger', 'verdict-out', 'head', 'test-user']);
   const testUser = flags['test-user'];
   if (testUser !== null && !deps.sandbox.TEST_USER.test(testUser)) throw new UsageError('--test-user must be a plain user name');
   if (flags.local && positionals.length > 0) {
@@ -187,6 +187,9 @@ export async function runCheck(argv, deps = defaultDeps) {
   }
   if (flags.local && flags.head !== null) {
     throw new UsageError('--head only applies to a pull request, not --local');
+  }
+  if (flags.local && flags['prove-outsider']) {
+    throw new UsageError('--prove-outsider only applies to a pull request, not --local');
   }
   if (flags.head !== null && !/^[0-9a-f]{40}$/.test(flags.head)) {
     throw new UsageError('--head must be a 40-character commit sha');
@@ -264,9 +267,11 @@ export async function runCheck(argv, deps = defaultDeps) {
     // No kind: the CI'd commit may be gone after a force-push, and apply
     // refuses a moved head before it reads anything else from the file.
     const verdict = makeVerdict('HUMAN', { kind: null, notes: [{ ok: false, text: 'PR changed after its CI completed; the new head gets its own gate run' }] });
-    if (flags['verdict-out'] !== null) {
+    const movedOutsider = Boolean(flags['prove-outsider'] && notAnAgentPr(pr, config));
+    if (flags['verdict-out'] !== null && !movedOutsider) {
       writeHandoff({ headSha: flags.head, kind: null, verdict: verdict.verdict, notes: verdict.notes, proven: false, reasons: [] });
     }
+    if (flags['verdict-out'] !== null) writeFileSync(`${resolve(deps.cwd(), flags['verdict-out'])}.landing`, movedOutsider ? 'no\n' : 'yes\n');
     deps.print(
       flags.json
         ? JSON.stringify({ ...verdict, mode: 'superseded', merged: false, ...proofFields(null) }, null, 2)
@@ -278,9 +283,25 @@ export async function runCheck(argv, deps = defaultDeps) {
   // Read once, before any PR code runs; the outcome is appended to this copy.
   const ledger = readLedger(ledgerPath);
   const notAgent = pr ? notAnAgentPr(pr, config) : null;
+  // Automatic workflow_run passes --prove-outsider. Dispatch and a bare CLI
+  // URL do not, so they keep today's "identity, then stop" refusal. A fork
+  // (including an unknown origin) never reaches test execution.
+  const outsider = Boolean(flags['prove-outsider'] && notAgent);
+  let landing = !outsider && config.mode !== 'off';
   let result;
   if (config.mode === 'off') {
+    landing = false;
     result = { verdict: makeVerdict('HUMAN', { notes: [{ ok: false, text: 'mergeproof is off for this repo' }] }) };
+  } else if (outsider && pr.isFork !== false) {
+    result = { verdict: makeVerdict('HUMAN', { notes: [{ ok: false, text: notAgent }] }) };
+  } else if (outsider && testUser === null) {
+    throw new Error('outsider proof requires --test-user');
+  } else if (outsider) {
+    if (input.ci === 'pending') {
+      input.ci = await gh.waitForChecks(prUrl, input.headSha, { timeoutSec: config.limits.ciWaitSec, sleep: deps.sleep, read: deps.gh.getChecksStatus });
+    }
+    result = evaluate({ root, ...input, config, ledger, ledgerPath, testUser }, deps);
+    result = { ...result, verdict: outsiderVerdict(result) };
   } else if (notAgent) {
     result = { verdict: makeVerdict('HUMAN', { notes: [{ ok: false, text: notAgent }] }) };
   } else {
@@ -296,7 +317,7 @@ export async function runCheck(argv, deps = defaultDeps) {
   // --verdict-out runs the gate for a separate apply job (M2): like --dry-run
   // it writes nothing to GitHub or the ledger, and it additionally hands the
   // verdict to that job as a file.
-  const readOnly = flags['dry-run'] || flags['verdict-out'] !== null;
+  const readOnly = flags['dry-run'] || flags['verdict-out'] !== null || outsider || config.mode === 'off';
   const mode = flags.local
     ? 'local'
     : config.mode === 'enforce' && !readOnly
@@ -320,7 +341,7 @@ export async function runCheck(argv, deps = defaultDeps) {
       { gh: deps.gh, now: deps.now },
     ));
   }
-  if (flags['verdict-out'] !== null) {
+  if (flags['verdict-out'] !== null && landing) {
     writeHandoff({
       headSha: input.headSha,
       kind: result.kind ?? null,
@@ -332,6 +353,42 @@ export async function runCheck(argv, deps = defaultDeps) {
       reasons: (result?.proof?.reasons ?? []).slice(0, MAX_REASONS),
     });
   }
-  deps.print(flags.json ? JSON.stringify({ ...verdict, mode, merged, ...proofFields(result.proof) }, null, 2) : text);
+  if (flags['verdict-out'] !== null) {
+    const landingPath = `${resolve(deps.cwd(), flags['verdict-out'])}.landing`;
+    mkdirSync(dirname(landingPath), { recursive: true });
+    writeFileSync(landingPath, landing ? 'yes\n' : 'no\n');
+  }
+  const evidence = outsider ? outsiderFields(result) : proofFields(result.proof);
+  deps.print(flags.json ? JSON.stringify({ ...verdict, mode, merged, ...evidence }, null, 2) : text);
   return EXIT_CODES[verdict.verdict];
+}
+
+// Outsider evidence, not a merge verdict. Exit stays HUMAN so apply cannot
+// treat the run as mergeable. A green CI rollup does not hide a red head
+// suite, and a deps change that ran no tests is not reported as a proof.
+function outsiderHeld(result) {
+  const proof = result.proof;
+  return (result.tamperNotes?.length ?? 0) === 0 && proof?.ranTests === true && proof.ok === true && proof.headRed !== true;
+}
+
+function outsiderVerdict(result) {
+  const tamper = result.tamperNotes ?? [];
+  if (tamper.length > 0) return makeVerdict('HUMAN', { kind: result.kind, notes: tamper.slice(0, 3) });
+  if (outsiderHeld(result)) {
+    return makeVerdict('HUMAN', { kind: result.kind, notes: [{ ok: true, text: 'proof held; not merged' }] });
+  }
+  const proof = result.proof;
+  const text = proof?.ranTests === true
+    ? (proof?.notes?.find((n) => n.ok === false)?.text ?? (proof?.headRed === true ? 'head suite failed' : 'proof did not hold'))
+    : 'no tests ran';
+  return makeVerdict('HUMAN', { kind: result.kind, notes: [{ ok: false, text }] });
+}
+
+function outsiderFields(result) {
+  if (outsiderHeld(result)) return { proven: true, reasons: [] };
+  // A fork or an off gate never called evaluate. The identity note is already
+  // on the verdict. reasons stays empty, the same as a proof that did not run.
+  if (!result.proof && !(result.tamperNotes?.length > 0)) return { proven: false, reasons: [] };
+  const notes = outsiderVerdict(result).notes.filter((n) => n.ok === false).map((n) => n.text);
+  return { proven: false, reasons: notes.slice(0, MAX_NOTES) };
 }

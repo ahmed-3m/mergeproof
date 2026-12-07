@@ -30,6 +30,9 @@ outputs:
   exit-code:
     description: 'mergeproof exit code — 0 MERGE, 3 RETRY, 4 HUMAN (verdicts); 2 usage error, 1 other error'
     value: ${{ steps.mergeproof.outputs.exit-code }}
+  landing:
+    description: 'yes when this run may start apply; no for outsider proof and mode off'
+    value: ${{ steps.mergeproof.outputs.landing }}
 
 runs:
   using: 'composite'
@@ -92,4 +95,20 @@ runs:
         # Workflows branch on the verdict: continue-on-error the step and read
         # this output instead of guessing from failure/success.
         echo "exit-code=$code" >> "$GITHUB_OUTPUT"
+        # check writes <verdict-out>.landing as yes or no. Missing file keeps
+        # the historical apply route (a check that predates the file).
+        landing=yes
+        verdict_out=""
+        prev=""
+        for a in "${argv[@]}"; do
+          case "$a" in
+            --verdict-out=*) verdict_out="${a#--verdict-out=}" ;;
+          esac
+          if [ "$prev" = "--verdict-out" ]; then verdict_out="$a"; fi
+          prev="$a"
+        done
+        if [ -n "$verdict_out" ] && [ -f "${verdict_out}.landing" ]; then
+          landing="$(tr -d '\r\n' < "${verdict_out}.landing")"
+        fi
+        echo "landing=$landing" >> "$GITHUB_OUTPUT"
         exit "$code"

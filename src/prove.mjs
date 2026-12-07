@@ -49,7 +49,7 @@ function countDropped(base, head) {
   return [{ ok: false, rule: 'testCountDropped', text: `test count dropped from ${base.count} on base to ${head.count} on head` }];
 }
 
-function result(notes, { blocked = false, tamperNotes = [] } = {}) {
+function result(notes, { blocked = false, tamperNotes = [], ranTests = false, headRed = false } = {}) {
   // Tampering is never weak: a retry would only teach better cheating.
   const failed = notes.some((n) => !n.ok) || tamperNotes.length > 0;
   return {
@@ -57,9 +57,14 @@ function result(notes, { blocked = false, tamperNotes = [] } = {}) {
     weak: failed && !blocked && tamperNotes.length === 0,
     // The notes stay strictly { ok, text }: they flow into verdict notes and
     // the verdict file. The structured reasons travel separately.
+    // ranTests / headRed are evidence for the outsider check. decide() does
+    // not read them, so an agent verdict is unchanged when CI is green and
+    // the head suite is red.
     notes: notes.map(({ ok, text }) => ({ ok, text })),
     reasons: notes.filter((n) => !n.ok && n.reason).map((n) => n.reason),
     tamperNotes,
+    ranTests,
+    headRed,
   };
 }
 
@@ -157,29 +162,55 @@ export function proveChange(kind, ctx) {
         b.source.length + b.tests.length > 0
           ? fail('dependency change bundled with code changes')
           : pass('only manifests and lockfiles changed'),
-      ]);
-    case 'docs':
-      return result([pass('only docs changed'), ciNote(ctx)], { blocked: ctx.ci === 'pending' });
+      ], { ranTests: false });
+    case 'docs': {
+      // Green, red, or pending CI is the evidence. Any other CI value makes
+      // ciNote run the head suite, and that run has to count as tests.
+      const local = ctx.ci !== 'green' && ctx.ci !== 'red' && ctx.ci !== 'pending';
+      const head = local ? headSuite(ctx) : null;
+      const note = head
+        ? (head.green ? ciNote(ctx, head) : failReason({ code: 'SUITE_RED_ON_HEAD' }))
+        : ciNote(ctx);
+      return result([pass('only docs changed'), note], {
+        blocked: ctx.ci === 'pending',
+        ranTests: Boolean(head) && (head.run?.count ?? null) !== 0,
+        headRed: Boolean(head && !head.green),
+      });
+    }
     case 'refactor': {
       if (b.tests.length > 0) return result([failReason({ code: 'REFACTOR_CHANGES_TESTS' })]);
       const base = ctx.runBase(null);
       if (base.failed.length > 0) {
-        return result([failReason({ code: 'SUITE_RED_ON_BASE' })], { blocked: true });
+        return result([failReason({ code: 'SUITE_RED_ON_BASE' })], { blocked: true, ranTests: true });
       }
       const head = headSuite(ctx);
       const notes = [pass('no test changes; full suite green on base')];
       notes.push(head.green ? ciNote(ctx, head) : failReason({ code: 'SUITE_RED_ON_HEAD' }));
       notes.push(...diffCoverageNotes(ctx, head));
-      return result(notes, { blocked: head.green && ctx.ci === 'pending', tamperNotes: countDropped(base, head.run) });
+      const counted = (run) => run?.count ?? null;
+      return result(notes, {
+        blocked: head.green && ctx.ci === 'pending',
+        tamperNotes: countDropped(base, head.run),
+        ranTests: counted(base) !== 0 && counted(head.run) !== 0,
+        headRed: !head.green,
+      });
     }
     case 'feature':
     case 'bugfix': {
       const proof = proveNewTests(ctx);
-      if (proof.some((n) => !n.ok)) return result(proof);
+      if (proof.some((n) => !n.ok)) {
+        const ranTests = proof.some((n) => n.reason?.code && n.reason.code !== 'NO_NEW_TEST');
+        return result(proof, { ranTests });
+      }
       // The base suite is red here (the new tests fail on it); only its count matters.
       const base = ctx.runBase(null);
       const head = headSuite(ctx);
-      return result([...proof, ciNote(ctx, head), ...diffCoverageNotes(ctx, head)], { blocked: ctx.ci === 'pending', tamperNotes: countDropped(base, head.run) });
+      return result([...proof, ciNote(ctx, head), ...diffCoverageNotes(ctx, head)], {
+        blocked: ctx.ci === 'pending',
+        tamperNotes: countDropped(base, head.run),
+        ranTests: true,
+        headRed: !head.green,
+      });
     }
     default:
       return result([fail('changes fit no single kind (tests only, or nothing)')], { blocked: true });

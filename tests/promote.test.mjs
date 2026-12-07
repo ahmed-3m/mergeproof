@@ -80,7 +80,7 @@ test('renderWorkflow fills the placeholders and pins every mergeproof reference 
   const pr = renderWorkflow(template('mergeproof-pr.yml'), { name: 'mergeproof-pr.yml', ref: SHA, label: 'v0.0.1' });
   assert.match(pr, /workflows: \["CI"\]/);
   assert.match(pr, /^ +run: ":" # zero dependencies: nothing to install$/m);
-  assert.equal(pr.match(/ahmed-3m\/mergeproof@/g).length, 2, 'gate and apply both use the action');
+  assert.equal(pr.match(/ahmed-3m\/mergeproof@/g).length, 3, 'gate, the older-pin retry, and apply use the action');
   const issue = renderWorkflow(template('mergeproof-issue.yml'), { name: 'mergeproof-issue.yml', ref: SHA, label: 'v0.0.1' });
   assert.match(issue, new RegExp(`^  MERGEPROOF_REF: ${SHA} # v0\\.0\\.1$`, 'm'), 'the checkout the container mounts is pinned too');
   assert.match(issue, /MERGEPROOF_INSTALL_COMMAND: ":"/);

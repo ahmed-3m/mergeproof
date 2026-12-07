@@ -44,6 +44,7 @@ Options:
   --head <sha>                    check/apply: the head whose CI completed; a PR that moved since stands down for its own new run
   --verdict-out <file>            check: write the verdict for an apply job, write nothing to GitHub
   --test-user <name>              check: run the PR's tests as this unprivileged OS user (sudo; Linux/macOS)
+  --prove-outsider                check: prove a same-repo non-agent PR; never merge it (automatic workflow_run only)
   --ledger <path>                 default .mergeproof/ledger.json; retro also reads events.jsonl next to it
   --ref <ref>                     sync: branch whose history is scanned (default HEAD)
   --harness <name>                dispatch: local coding agent to run (phase 1: agy); loop: claude, gemini, agy or opencode; its login comes from agents.identities on the base branch, and the identity account's PAT must be in the MERGEPROOF_DISPATCH_TOKEN environment variable
