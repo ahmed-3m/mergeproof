@@ -91,6 +91,63 @@ function detectTestCommand(root, files) {
   return 'npm test';
 }
 
+function readPackageJson(root, files) {
+  if (!files.includes('package.json')) return null;
+  try {
+    return JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+// The per-file command the proof runs each new test file with, keyed by the
+// runner a test command names. `node --test` is the config default.
+const FILE_RUNNERS = [
+  { name: 'vitest', re: /(?:^|[\s/;&|(])vitest(?=$|[\s;&|)])/, command: 'npx vitest run' },
+  { name: 'jest', re: /(?:^|[\s/;&|(])jest(?=$|[\s;&|)])/, command: 'npx jest' },
+  { name: 'mocha', re: /(?:^|[\s/;&|(])mocha(?=$|[\s;&|)])/, command: 'npx mocha' },
+  { name: 'pytest', re: /(?:^|[\s/;&|(])pytest(?=$|[\s;&|)])/, command: 'python -m pytest -q' },
+  { name: 'node:test', re: /(?:^|[\s/;&|(])node(?:\s+--?[\w-]+(?:=\S+)?)*\s+--test(?=$|[\s=])/, command: 'node --test' },
+];
+const RUN_SCRIPT = /^(?:npm\s+(?:run(?:-script)?\s+)?|pnpm\s+(?:run\s+)?|yarn\s+(?:run\s+)?)([\w:.-]+)\s*$/;
+
+/** Runners named in a command, following `npm test` / `npm run <script>` one level into package.json scripts. */
+function runnersIn(command, pkg) {
+  const scripts = pkg?.scripts ?? {};
+  let text = command.trim();
+  const m = RUN_SCRIPT.exec(text);
+  if (m && typeof scripts[m[1]] === 'string') {
+    text = scripts[m[1]];
+    const inner = RUN_SCRIPT.exec(text.trim());
+    if (inner && typeof scripts[inner[1]] === 'string') text = scripts[inner[1]];
+  }
+  return FILE_RUNNERS.filter((r) => r.re.test(text));
+}
+
+/**
+ * The per-file test command (`testFileCommand`) that matches the full-suite
+ * test command. Without it every new jest, vitest, mocha or pytest test runs
+ * under `node --test` on both base and head, fails on both, and the proof is
+ * weak forever. Unknown or ambiguous: the default plus a note to set it.
+ */
+function detectTestFileCommand(testCommand, pkg) {
+  let found = runnersIn(testCommand, pkg);
+  let from = 'the test command';
+  if (found.length === 0 && pkg) {
+    const deps = { ...(pkg.dependencies ?? {}), ...(pkg.devDependencies ?? {}) };
+    found = FILE_RUNNERS.filter((r) => ['vitest', 'jest', 'mocha'].includes(r.name) && Object.hasOwn(deps, r.name));
+    from = 'package.json dependencies';
+  }
+  const fallback = defaultConfig().testFileCommand;
+  if (found.length === 1) return { command: found[0].command, runner: found[0].name, note: null };
+  const why = found.length === 0 ? 'found no known test runner (node:test, jest, vitest, mocha, pytest)' : `found several test runners in ${from} (${found.map((r) => r.name).join(', ')})`;
+  return {
+    command: fallback,
+    runner: null,
+    note: `${why}: testFileCommand stays "${fallback}" — pass --test-file-command with the command that runs one test file, or every new test will fail its proof`,
+  };
+}
+
 /** Default test globs kept as they are; a stray __tests__/ or spec/ dir is added when nothing matches. */
 function detectTestPaths(root, files) {
   const paths = [...defaultConfig().paths.tests]; // never drop the defaults
@@ -209,6 +266,23 @@ export function detect(root, deps = defaultDeps) {
   assertScalarValue(installCommand, 'the install command');
   const testCommand = o.testCommand ?? detectTestCommand(root, files);
   if (!testCommand) throw new UsageError(`--test-command is required: package.json has no scripts.test beyond npm\u2019s placeholder`);
+  if (o.testFileCommand !== undefined && !o.testFileCommand.trim()) throw new UsageError('--test-file-command must not be empty');
+  const pkg = readPackageJson(root, files);
+  let testFileCommand = o.testFileCommand;
+  let runner = null;
+  if (testFileCommand === undefined) {
+    const found = detectTestFileCommand(testCommand, pkg);
+    testFileCommand = found.command;
+    runner = found.runner;
+    if (found.note) notes.push(found.note);
+    else if (found.command !== defaultConfig().testFileCommand) notes.push(`testFileCommand set to "${found.command}" (${found.runner} found in the test command)`);
+  }
+  if (installCommand === ':') {
+    notes.push('no package.json or lockfile found: the gate installs nothing before running tests \u2014 pass --install-command with your real install (e.g. pip install -r requirements.txt)');
+  }
+  if (runner === 'pytest' || /(?:^|\s)(?:python3?\s+-m\s+)?pytest(?:\s|$)/.test(testFileCommand)) {
+    notes.push('the agent container image is Node-only: set the MERGEPROOF_AGENT_IMAGE variable to a digest-pinned image with Python and your test dependencies, or the agent\u2019s local preflight cannot run pytest');
+  }
   const testPaths = detectTestPaths(root, files);
   const ciWorkflow = detectCiWorkflow(root, o.ciWorkflow);
   assertScalarValue(ciWorkflow, 'the CI workflow name');
@@ -224,6 +298,7 @@ export function detect(root, deps = defaultDeps) {
     botLogin: o.botLogin,
     installCommand,
     testCommand,
+    testFileCommand,
     testPaths,
     ciWorkflow,
     notes,
@@ -234,6 +309,7 @@ function configText(detected) {
   const defaults = defaultConfig();
   const out = { mode: 'shadow' }; // constraint 7: new installs are safe by default
   if (detected.testCommand !== defaults.testCommand) out.testCommand = detected.testCommand;
+  if (detected.testFileCommand !== defaults.testFileCommand) out.testFileCommand = detected.testFileCommand;
   if (JSON.stringify(detected.testPaths) !== JSON.stringify(defaults.paths.tests)) out.paths = { tests: detected.testPaths };
   out.agents = { logins: [detected.botLogin] };
   return `${JSON.stringify(out, null, 2)}\n`;
@@ -480,7 +556,7 @@ export async function runInit(argv, deps = defaultDeps) {
   const { positionals, flags } = parseFlags(
     argv,
     ['dry-run', 'yes', 'force', 'json'],
-    ['agent', 'model', 'base-url', 'bot-login', 'ci-workflow', 'install-command', 'test-command'],
+    ['agent', 'model', 'base-url', 'bot-login', 'ci-workflow', 'install-command', 'test-command', 'test-file-command'],
   );
   if (positionals.length > 0) throw new UsageError('init takes no arguments');
 
@@ -499,6 +575,7 @@ export async function runInit(argv, deps = defaultDeps) {
     ciWorkflow: flags['ci-workflow'],
     installCommand: flags['install-command'],
     testCommand: flags['test-command'],
+    testFileCommand: flags['test-file-command'],
   };
   const overrides = {};
   for (const [k, v] of Object.entries(fromFlags)) if (v !== null) overrides[k] = v;
