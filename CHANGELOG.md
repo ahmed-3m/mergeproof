@@ -13,6 +13,7 @@ All notable changes to this project are documented here. The format follows [Kee
 - `sync` records `closedBy` and `closedByAuthor` when an `open` proven outcome settles to `closed` (MP-122), reading the last `closed` event from `repos/{repo}/issues/{n}/events?per_page=100`; failed or missing event reads leave both `null`. Measurement only; `trustFor` is untouched.
 
 ### Changed
+- ci: `ci.yml` gains a `ci-ok` job that succeeds only when the whole test matrix and `package-smoke` succeeded, so branch protection can require that one check instead of seven, and a `workflow_dispatch` trigger to start CI by hand when GitHub drops a `pull_request` event.
 - docs: README synced with v1.0.0 status, `.mergeproof.json` self-gating identities (`mergeproof-bot` on `gemini-cli`/`gemini-3-flash-preview`), `glm-5.4` quick-start example, bounded opening claim, and links to the interactive playground and deterministic guardrails blog post.
 - ROADMAP marks MP-108 and MP-110 done and MP-111 ready; the main-guard comment now describes the `protect-main` ruleset.
 - ROADMAP gains Phase H (measure trust signals) with four `later` items, MP-122 to MP-125: sync records who closed an unmerged proven PR and which release first shipped each merge, and retro shows both. Measurement only; nothing feeds `trustFor`.
