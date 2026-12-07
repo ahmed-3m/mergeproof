@@ -91,6 +91,321 @@ function detectTestCommand(root, files) {
   return 'npm test';
 }
 
+function readPackageJson(root, files) {
+  if (!files.includes('package.json')) return null;
+  try {
+    return JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+// The per-file command the proof runs each new test file with. A runner counts
+// only as the program being executed (`jest --coverage`, `npx vitest run`,
+// `python -m pytest`), never as an argument (`echo jest`). `node --test` is
+// the config default; a Node option with a separate value (`--require
+// ./setup.cjs`) does not hide `--test`.
+const FILE_RUNNERS = [
+  { name: 'vitest', command: 'npx vitest run' },
+  { name: 'jest', command: 'npx jest --runTestsByPath' },
+  { name: 'mocha', command: 'npx mocha' },
+  { name: 'pytest', command: 'python -m pytest -q' },
+  { name: 'node:test', command: 'node --test' },
+];
+const RUNNER_BINS = new Set(['vitest', 'jest', 'mocha', 'pytest']);
+// Runner flags that do not change which files run or how they load, so a
+// per-file command works without them. Any other flag the test command passes
+// (`--config x`, `--import tsx`, `--experimental-strip-types`) gets a note.
+const HARMLESS_FLAGS = new Set([
+  '--ci', '--coverage', '--silent', '--verbose', '--passWithNoTests', '--runInBand', '-i',
+  '--color', '--colors', '--no-color', '--no-colors', '--watchAll=false', '--watch=false', '-q', '--quiet', '-v',
+  '--reporter', '--test-reporter', '--test-reporter-destination',
+]);
+
+// Flags whose next argv element is the value when that element is not itself a flag.
+const PM_VALUE_FLAGS = new Set(['--prefix', '-C', '--dir', '--workspace', '-w', '--filter', '-F', '--userconfig', '--cache', '--script-shell', '--loglevel', '--registry', '--user']);
+const NPX_VALUE_FLAGS = new Set(['--package', '-p', '--call', '-c', '--shell', '--npm', '--node-options']);
+const NODE_VALUE_FLAGS = new Set([
+  '-r', '--require', '--import', '-e', '--eval', '-p', '--print', '-C', '--conditions',
+  '--experimental-loader', '--loader', '--experimental-policy', '--policy-integrity',
+  '--test-reporter', '--test-reporter-destination', '--test-name-pattern', '--test-skip-pattern',
+  '--test-coverage-include', '--test-coverage-exclude', '--test-timeout', '--test-concurrency',
+  '--watch-path', '--env-file', '--env-file-if-exists', '--input-type', '--experimental-default-type',
+  '--disable-warning', '--allow-fs-read', '--allow-fs-write', '--allow-child-process', '--allow-worker',
+  '--heap-prof-dir', '--cpu-prof-dir', '--diagnostic-dir', '--redirect-warnings', '--report-dir',
+  '--report-filename', '--openssl-config', '--use-largepages', '--stack-trace-limit', '--title',
+]);
+// Optional values. A path is the script, not the value (`node --inspect ./bin/jest`).
+const NODE_OPTIONAL_VALUE = new Set(['--inspect', '--inspect-brk', '--inspect-port', '--inspect-publish-uid']);
+
+// Root lockfiles detectInstallCommand does not turn into an install. `:` with
+// one of these present is not "no lockfile".
+const OTHER_LOCKFILES = [
+  'Cargo.lock', 'poetry.lock', 'uv.lock', 'Pipfile.lock', 'pdm.lock', 'bun.lock', 'bun.lockb',
+  'composer.lock', 'Gemfile.lock', 'packages.lock.json', 'pubspec.lock', 'mix.lock', 'flake.lock',
+  'go.sum', 'Package.resolved', 'deno.lock',
+];
+
+function basenameBin(token) {
+  return token.replace(/^.*[/\\]/, '').replace(/\.(?:cmd|exe|bat|js|cjs|mjs)$/i, '');
+}
+
+/** Shell separators outside quotes. `&&`, `||`, `|`, `&` and `;` each start a new command. */
+function splitSegments(command) {
+  const parts = [];
+  let cur = '';
+  let quote = null;
+  for (let i = 0; i < command.length; i++) {
+    const c = command[i];
+    if (quote) {
+      cur += c;
+      if (c === quote) quote = null;
+      continue;
+    }
+    if (c === '"' || c === "'") {
+      quote = c;
+      cur += c;
+      continue;
+    }
+    if (c === '&' || c === '|' || c === ';' || c === '\n') {
+      if ((c === '&' || c === '|') && command[i + 1] === c) i += 1;
+      if (cur.trim()) parts.push(cur.trim());
+      cur = '';
+      continue;
+    }
+    cur += c;
+  }
+  if (cur.trim()) parts.push(cur.trim());
+  return parts;
+}
+
+/** Whitespace tokens with matching quotes removed. An unclosed quote is kept as text. */
+function tokenize(command) {
+  const tokens = [];
+  let cur = '';
+  let quote = null;
+  for (let i = 0; i < command.length; i++) {
+    const c = command[i];
+    if (quote) {
+      if (c === quote) quote = null;
+      else cur += c;
+      continue;
+    }
+    if (c === '"' || c === "'") {
+      quote = c;
+      continue;
+    }
+    if (/\s/.test(c)) {
+      if (cur) tokens.push(cur);
+      cur = '';
+      continue;
+    }
+    cur += c;
+  }
+  if (cur) tokens.push(cur);
+  return tokens;
+}
+
+function skipFlags(args, valueFlags) {
+  let i = 0;
+  while (i < args.length && args[i].startsWith('-')) {
+    const flag = args[i];
+    if (flag === '--') return i + 1;
+    i += 1;
+    if (!flag.includes('=') && valueFlags.has(flag) && i < args.length && !args[i].startsWith('-')) i += 1;
+  }
+  return i;
+}
+
+function stripEnv(tokens) {
+  let i = 0;
+  while (i < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[i])) i += 1;
+  return tokens.slice(i);
+}
+
+function looksLikeOptionalValue(token) {
+  if (token.startsWith('-') || token.includes('/') || token.includes('\\')) return false;
+  return /^\d+$/.test(token) || /^[^/\s]+:\d+$/.test(token);
+}
+
+/**
+ * `{ test: true, flags }` when `--test` is a Node flag; otherwise the script
+ * path, if one was reached, with the Node flags before it and the script's own
+ * arguments after it.
+ */
+function nodeInvocation(args) {
+  let i = 0;
+  const flags = [];
+  while (i < args.length) {
+    const a = args[i];
+    if (a === '--') return { script: args[i + 1] ?? null, flags, rest: args.slice(i + 2) };
+    if (a === '--test' || a.startsWith('--test=')) {
+      // Flags after --test (other than files) also reach every test file; a
+      // flag's separate value (`--import tsx`) stays with it.
+      for (let j = i + 1; j < args.length; j++) {
+        const f = args[j];
+        if (!f.startsWith('-')) continue;
+        if (!f.includes('=') && NODE_VALUE_FLAGS.has(f) && j + 1 < args.length && !args[j + 1].startsWith('-')) flags.push(`${f} ${args[++j]}`);
+        else flags.push(f);
+      }
+      return { test: true, flags };
+    }
+    if (!a.startsWith('-')) return { script: a, flags, rest: args.slice(i + 1) };
+    const name = a.includes('=') ? null : a;
+    i += 1;
+    if (name && NODE_VALUE_FLAGS.has(name) && i < args.length && !args[i].startsWith('-')) flags.push(`${a} ${args[i++]}`);
+    else if (name && NODE_OPTIONAL_VALUE.has(name) && i < args.length && looksLikeOptionalValue(args[i])) flags.push(`${a} ${args[i++]}`);
+    else flags.push(a);
+  }
+  return {};
+}
+
+function isPython(bin) {
+  return bin === 'py' || /^python\d*(?:\.\d+)?$/.test(bin);
+}
+
+/** Record a runner and the non-harmless flags the test command passes it. `found.flags`: name → Set of flags. */
+function addRunner(found, name, flags) {
+  found.add(name);
+  found.flags ??= new Map();
+  const set = found.flags.get(name) ?? new Set();
+  for (const f of flags) if (!HARMLESS_FLAGS.has(f) && !HARMLESS_FLAGS.has(f.split(/[= ]/)[0])) set.add(f);
+  found.flags.set(name, set);
+}
+
+function recognize(bin, args, found) {
+  if (bin === 'node' || bin === 'nodejs') {
+    const inv = nodeInvocation(args);
+    if (inv.test) addRunner(found, 'node:test', inv.flags);
+    else if (inv.script) {
+      const scriptBin = basenameBin(inv.script);
+      // `node --experimental-vm-modules ./node_modules/.bin/jest --config x`:
+      // both the Node flags and the script's flags reach the runner.
+      if (scriptBin !== 'node' && scriptBin !== 'nodejs') recognize(scriptBin, [...inv.flags, ...inv.rest], found);
+    }
+    return;
+  }
+  if (isPython(bin) && args[0] === '-m' && typeof args[1] === 'string') {
+    const mod = basenameBin(args[1]);
+    if (RUNNER_BINS.has(mod)) addRunner(found, mod, args.slice(2).filter((a) => a.startsWith('-')));
+    return;
+  }
+  if (RUNNER_BINS.has(bin)) addRunner(found, bin, args.filter((a) => a.startsWith('-')));
+}
+
+/** Follow `npm`/`pnpm`/`yarn` into `scripts[name]`, or the binary `yarn jest` runs when no script has that name. */
+function followPm(args, pkg, depth, found) {
+  const i = skipFlags(args, PM_VALUE_FLAGS);
+  if (i >= args.length) return;
+  const head = args[i];
+  if (head === 'exec' || head === 'dlx' || head === 'x') {
+    const rest = args.slice(i + 1);
+    const j = skipFlags(rest, NPX_VALUE_FLAGS);
+    if (j < rest.length) recognize(basenameBin(rest[j]), rest.slice(j + 1), found);
+    return;
+  }
+  let scriptName = null;
+  let binaryIfMissing = false;
+  if (head === 'run' || head === 'run-script') {
+    const rest = args.slice(i + 1);
+    const j = skipFlags(rest, PM_VALUE_FLAGS);
+    scriptName = rest[j];
+    if (!scriptName || scriptName.startsWith('-')) return;
+  } else if (head === 'test' || head === 't' || head === 'tst') {
+    scriptName = 'test';
+  } else if (head === 'start') {
+    scriptName = 'start';
+  } else {
+    scriptName = head;
+    binaryIfMissing = true;
+  }
+  const body = pkg?.scripts?.[scriptName];
+  if (typeof body === 'string' && depth < 2) {
+    const inner = new Set();
+    // Flags after `--` are forwarded to the script; package-manager options before it are not.
+    const sep = args.indexOf('--');
+    const forwarded = sep === -1 ? [] : args.slice(sep + 1).filter((a) => a.startsWith('-'));
+    for (const runner of runnersIn(body, pkg, depth + 1, inner)) addRunner(found, runner.name, [...(inner.flags?.get(runner.name) ?? []), ...forwarded]);
+    return;
+  }
+  if (binaryIfMissing) recognize(basenameBin(head), args.slice(i + 1), found);
+}
+
+function collect(tokens, pkg, depth, found) {
+  const rest = stripEnv(tokens);
+  if (rest.length === 0) return;
+  const bin = basenameBin(rest[0]);
+  if (bin === 'cross-env' || bin === 'cross-env-shell') {
+    let i = 1;
+    while (i < rest.length) {
+      const t = rest[i];
+      if (t === '--') {
+        i += 1;
+        break;
+      }
+      if (t.startsWith('-') || /^[A-Za-z_][A-Za-z0-9_]*=/.test(t)) {
+        i += 1;
+        continue;
+      }
+      break;
+    }
+    collect(rest.slice(i), pkg, depth, found);
+    return;
+  }
+  if (bin === 'npx' || bin === 'pnpx') {
+    const args = rest.slice(1);
+    const j = skipFlags(args, NPX_VALUE_FLAGS);
+    if (j < args.length) recognize(basenameBin(args[j]), args.slice(j + 1), found);
+    return;
+  }
+  if (bin === 'npm' || bin === 'pnpm' || bin === 'yarn') {
+    followPm(rest.slice(1), pkg, depth, found);
+    return;
+  }
+  recognize(bin, rest.slice(1), found);
+}
+
+/** Runners a command executes, following package-manager scripts two levels (`npm test` → `npm run unit` → the runner). */
+function runnersIn(command, pkg, depth = 0, found = new Set()) {
+  if (typeof command !== 'string' || depth > 2) return [];
+  for (const segment of splitSegments(command)) collect(tokenize(segment), pkg, depth, found);
+  return FILE_RUNNERS.filter((r) => found.has(r.name));
+}
+
+/**
+ * The per-file test command (`testFileCommand`) that matches the full-suite
+ * test command. Without it every new jest, vitest, mocha or pytest test runs
+ * under `node --test` on both base and head, fails on both, and the proof is
+ * weak forever. Unknown or ambiguous: the default plus a note to set it.
+ */
+function detectTestFileCommand(testCommand, pkg) {
+  const seen = new Set();
+  let found = runnersIn(testCommand, pkg, 0, seen);
+  let from = 'the test command';
+  if (found.length === 0 && pkg) {
+    const deps = { ...(pkg.dependencies ?? {}), ...(pkg.devDependencies ?? {}) };
+    found = FILE_RUNNERS.filter((r) => ['vitest', 'jest', 'mocha'].includes(r.name) && Object.hasOwn(deps, r.name));
+    from = 'package.json dependencies';
+  }
+  const fallback = defaultConfig().testFileCommand;
+  if (found.length === 1) {
+    const { command, name } = found[0];
+    const flags = [...(seen.flags?.get(name) ?? [])];
+    // A per-file command without the suite's loader or config flags cannot run a
+    // TypeScript or configured test file: say so instead of guessing.
+    const note = flags.length
+      ? `testFileCommand set to "${command}" but the test command also passes ${flags.join(' ')} to ${name}: if a test file needs them, pass --test-file-command with them`
+      : null;
+    return { command, runner: name, from, note };
+  }
+  const why = found.length === 0 ? 'found no known test runner (node:test, jest, vitest, mocha, pytest)' : `found several test runners in ${from} (${found.map((r) => r.name).join(', ')})`;
+  return {
+    command: fallback,
+    runner: null,
+    note: `${why}: testFileCommand stays "${fallback}" — pass --test-file-command with the command that runs one test file, or every new test will fail its proof`,
+  };
+}
+
 /** Default test globs kept as they are; a stray __tests__/ or spec/ dir is added when nothing matches. */
 function detectTestPaths(root, files) {
   const paths = [...defaultConfig().paths.tests]; // never drop the defaults
@@ -209,6 +524,32 @@ export function detect(root, deps = defaultDeps) {
   assertScalarValue(installCommand, 'the install command');
   const testCommand = o.testCommand ?? detectTestCommand(root, files);
   if (!testCommand) throw new UsageError(`--test-command is required: package.json has no scripts.test beyond npm\u2019s placeholder`);
+  if (o.testFileCommand !== undefined && !o.testFileCommand.trim()) throw new UsageError('--test-file-command must not be empty');
+  if (o.testFileCommand !== undefined) assertScalarValue(o.testFileCommand, '--test-file-command');
+  const pkg = readPackageJson(root, files);
+  let testFileCommand = o.testFileCommand;
+  let runner = null;
+  if (testFileCommand === undefined) {
+    const found = detectTestFileCommand(testCommand, pkg);
+    testFileCommand = found.command;
+    runner = found.runner;
+    if (found.note) notes.push(found.note);
+    else if (found.command !== defaultConfig().testFileCommand) notes.push(`testFileCommand set to "${found.command}" (${found.runner} found in ${found.from})`);
+  }
+  // `:` from `--install-command :` is the caller's choice. `:` from detection
+  // means no package.json and no npm/pnpm/yarn lockfile; another ecosystem's
+  // lockfile is still a lockfile.
+  if (installCommand === ':' && o.installCommand == null) {
+    const others = OTHER_LOCKFILES.filter((name) => files.includes(name));
+    notes.push(
+      others.length === 0
+        ? 'no package.json or lockfile found: the gate installs nothing before running tests \u2014 pass --install-command with your real install (e.g. pip install -r requirements.txt)'
+        : `found ${others.join(', ')}, which init does not install from: the gate installs nothing before running tests \u2014 pass --install-command with your real install`,
+    );
+  }
+  if (runner === 'pytest' || /(?:^|\s)(?:python3?\s+-m\s+)?pytest(?:\s|$)/.test(testFileCommand)) {
+    notes.push('the agent container image is Node-only: set the MERGEPROOF_AGENT_IMAGE variable to a digest-pinned image with Python and your test dependencies, or the agent\u2019s local preflight cannot run pytest');
+  }
   const testPaths = detectTestPaths(root, files);
   const ciWorkflow = detectCiWorkflow(root, o.ciWorkflow);
   assertScalarValue(ciWorkflow, 'the CI workflow name');
@@ -224,6 +565,7 @@ export function detect(root, deps = defaultDeps) {
     botLogin: o.botLogin,
     installCommand,
     testCommand,
+    testFileCommand,
     testPaths,
     ciWorkflow,
     notes,
@@ -234,6 +576,7 @@ function configText(detected) {
   const defaults = defaultConfig();
   const out = { mode: 'shadow' }; // constraint 7: new installs are safe by default
   if (detected.testCommand !== defaults.testCommand) out.testCommand = detected.testCommand;
+  if (detected.testFileCommand !== defaults.testFileCommand) out.testFileCommand = detected.testFileCommand;
   if (JSON.stringify(detected.testPaths) !== JSON.stringify(defaults.paths.tests)) out.paths = { tests: detected.testPaths };
   out.agents = { logins: [detected.botLogin] };
   return `${JSON.stringify(out, null, 2)}\n`;
@@ -480,7 +823,7 @@ export async function runInit(argv, deps = defaultDeps) {
   const { positionals, flags } = parseFlags(
     argv,
     ['dry-run', 'yes', 'force', 'json'],
-    ['agent', 'model', 'base-url', 'bot-login', 'ci-workflow', 'install-command', 'test-command'],
+    ['agent', 'model', 'base-url', 'bot-login', 'ci-workflow', 'install-command', 'test-command', 'test-file-command'],
   );
   if (positionals.length > 0) throw new UsageError('init takes no arguments');
 
@@ -499,6 +842,7 @@ export async function runInit(argv, deps = defaultDeps) {
     ciWorkflow: flags['ci-workflow'],
     installCommand: flags['install-command'],
     testCommand: flags['test-command'],
+    testFileCommand: flags['test-file-command'],
   };
   const overrides = {};
   for (const [k, v] of Object.entries(fromFlags)) if (v !== null) overrides[k] = v;

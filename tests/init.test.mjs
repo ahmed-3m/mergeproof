@@ -155,6 +155,211 @@ test('detect finds npm test, and --test-command overrides it', async () => {
   }
 });
 
+const pkgWith = (fields) => `${JSON.stringify({ name: 'app', ...fields }, null, 2)}\n`;
+
+test('detect derives testFileCommand from the runner the test command names', async () => {
+  const cases = [
+    // [package.json fields, --test-command or undefined, expected testFileCommand]
+    [{ scripts: { test: 'node --test' } }, undefined, 'node --test'],
+    [{ scripts: { test: 'node --experimental-strip-types --test tests/' } }, undefined, 'node --test'],
+    [{ scripts: { test: 'jest --coverage' } }, undefined, 'npx jest --runTestsByPath'],
+    [{ scripts: { test: 'vitest run' } }, undefined, 'npx vitest run'],
+    [{ scripts: { test: 'vitest' } }, undefined, 'npx vitest run'],
+    [{ scripts: { test: 'mocha "test/**/*.js"' } }, undefined, 'npx mocha'],
+    [{ scripts: { test: 'cross-env NODE_ENV=test ./node_modules/.bin/jest' } }, undefined, 'npx jest --runTestsByPath'],
+    // A Node option whose value is a separate argument does not hide --test,
+    // even when jest is the only recognized dependency.
+    [{ scripts: { test: 'node --require ./test/setup.cjs --test' }, devDependencies: { jest: '^30' } }, undefined, 'node --test'],
+    [{ scripts: { test: 'node --test-reporter spec --require ./setup.cjs --test' } }, undefined, 'node --test'],
+    [{ scripts: { test: 'node --experimental-vm-modules ./node_modules/.bin/jest' } }, undefined, 'npx jest --runTestsByPath'],
+    // A runner name is the program, not an argument. The script `npm run` points at is still read.
+    [{ scripts: { test: 'echo jest && npm run unit', unit: 'node --test' }, devDependencies: { jest: '^30' } }, undefined, 'node --test'],
+    // npm run <script> is followed into package.json scripts.
+    [{ scripts: { test: 'npm run test:unit', 'test:unit': 'vitest run' } }, undefined, 'npx vitest run'],
+    // Extra arguments, a flag before the script name, and a cross-env prefix still name the script.
+    [{ scripts: { test: 'vitest run' } }, 'npm test -- --coverage', 'npx vitest run'],
+    [{ scripts: { test: 'vitest run' } }, 'npm run --silent test', 'npx vitest run'],
+    [{ scripts: { test: 'vitest run' } }, 'npm --silent test', 'npx vitest run'],
+    [{ scripts: { test: 'vitest run' } }, 'pnpm --filter app test', 'npx vitest run'],
+    [{ scripts: { test: 'vitest run' } }, 'cross-env CI=1 npm test', 'npx vitest run'],
+    [{ scripts: { test: 'pnpm run --silent test:unit', 'test:unit': 'mocha' } }, undefined, 'npx mocha'],
+    [{ scripts: { test: 'yarn jest' } }, undefined, 'npx jest --runTestsByPath'],
+    // --test-command is read the same way (the gap: --test-command pytest kept node --test).
+    [{ scripts: { test: 'node --test' } }, 'python -m pytest', 'python -m pytest -q'],
+    [{ scripts: { test: 'node --test' } }, 'pytest tests/', 'python -m pytest -q'],
+    [{ scripts: { test: 'node --test' } }, 'vitest run', 'npx vitest run'],
+    [{ scripts: { test: 'vitest run' } }, 'npm test', 'npx vitest run'],
+    // A script that names no runner falls back to the dependencies.
+    [{ scripts: { test: './scripts/test.sh' }, devDependencies: { jest: '^30.0.0' } }, undefined, 'npx jest --runTestsByPath'],
+  ];
+  for (const [fields, testCommand, expected] of cases) {
+    const repo = makeRepo({ 'package.json': pkgWith(fields), '.github/workflows/ci.yml': ci('CI', 'pull_request') });
+    try {
+      const d = detect(repo.dir, detectDeps(repo, { model: 'm', botLogin: 'bot', ...(testCommand ? { testCommand } : {}) }));
+      assert.equal(d.testFileCommand, expected, JSON.stringify({ fields, testCommand }));
+      assert.ok(!d.notes.some((n) => /testFileCommand stays/.test(n)), 'a detected runner leaves no warning');
+    } finally {
+      repo.cleanup();
+    }
+  }
+});
+
+test('an unknown or ambiguous runner keeps node --test and says to pass --test-file-command', async () => {
+  const cases = [
+    [{ scripts: { test: './scripts/test.sh' } }, /found no known test runner/],
+    [{ scripts: { test: 'node --test && vitest run' } }, /several test runners in the test command \(vitest, node:test\)/],
+    [{ scripts: { test: './run.sh' }, devDependencies: { jest: '1', vitest: '1' } }, /several test runners in package.json dependencies \(vitest, jest\)/],
+  ];
+  for (const [fields, why] of cases) {
+    const repo = makeRepo({ 'package.json': pkgWith(fields), '.github/workflows/ci.yml': ci('CI', 'pull_request') });
+    try {
+      const d = detect(repo.dir, detectDeps(repo, { model: 'm', botLogin: 'bot' }));
+      assert.equal(d.testFileCommand, 'node --test');
+      const note = d.notes.find((n) => /testFileCommand stays "node --test"/.test(n));
+      assert.ok(note, JSON.stringify(d.notes));
+      assert.match(note, why);
+      assert.match(note, /--test-file-command/);
+    } finally {
+      repo.cleanup();
+    }
+  }
+});
+
+test('the testFileCommand note names the command or the dependencies, whichever was used', async () => {
+  const fromCommand = makeRepo({
+    'package.json': pkgWith({ scripts: { test: 'jest --coverage' } }),
+    '.github/workflows/ci.yml': ci('CI', 'pull_request'),
+  });
+  const fromDeps = makeRepo({
+    'package.json': pkgWith({ scripts: { test: './scripts/test.sh' }, devDependencies: { jest: '1' } }),
+    '.github/workflows/ci.yml': ci('CI', 'pull_request'),
+  });
+  const hidden = makeRepo({
+    'package.json': pkgWith({ scripts: { test: 'node --require ./test/setup.cjs --test' }, devDependencies: { jest: '1' } }),
+    '.github/workflows/ci.yml': ci('CI', 'pull_request'),
+  });
+  try {
+    const command = detect(fromCommand.dir, detectDeps(fromCommand, { model: 'm', botLogin: 'bot' }));
+    assert.match(command.notes.join('\n'), /jest found in the test command/);
+    const deps = detect(fromDeps.dir, detectDeps(fromDeps, { model: 'm', botLogin: 'bot' }));
+    assert.match(deps.notes.join('\n'), /jest found in package\.json dependencies/);
+    assert.doesNotMatch(deps.notes.join('\n'), /found in the test command/);
+    const nodeTest = detect(hidden.dir, detectDeps(hidden, { model: 'm', botLogin: 'bot' }));
+    assert.equal(nodeTest.testFileCommand, 'node --test');
+    assert.equal(nodeTest.notes.some((n) => /jest/.test(n)), false);
+  } finally {
+    fromCommand.cleanup();
+    fromDeps.cleanup();
+    hidden.cleanup();
+  }
+});
+
+test('runner flags a per-file run may need are named in a note; harmless ones are not', async () => {
+  const cases = [
+    // [scripts.test, expected testFileCommand, flags the note must name, or null for no note]
+    ['node --experimental-strip-types --test', 'node --test', '--experimental-strip-types to node:test'],
+    ['node --import tsx --test', 'node --test', '--import tsx to node:test'],
+    ['node --test --import tsx tests/', 'node --test', '--import tsx to node:test'],
+    ['jest --config jest.unit.js', 'npx jest --runTestsByPath', '--config to jest'],
+    ['vitest run --config vitest.unit.ts', 'npx vitest run', '--config to vitest'],
+    ['jest --coverage --ci', 'npx jest --runTestsByPath', null],
+    ['node --experimental-vm-modules ./node_modules/.bin/jest --config jest.unit.js', 'npx jest --runTestsByPath', '--experimental-vm-modules --config to jest'],
+    ['npm run unit -- --config vitest.unit.ts', 'npx vitest run', '--config to vitest'],
+    ['npm run unit -- --coverage', 'npx vitest run', null],
+    ['node --test', 'node --test', null],
+  ];
+  for (const [script, expected, flags] of cases) {
+    const repo = makeRepo({ 'package.json': pkgWith({ scripts: { test: script, unit: 'vitest run' } }), '.github/workflows/ci.yml': ci('CI', 'pull_request') });
+    try {
+      const d = detect(repo.dir, detectDeps(repo, { model: 'm', botLogin: 'bot' }));
+      assert.equal(d.testFileCommand, expected, script);
+      const note = d.notes.find((n) => /also passes/.test(n));
+      if (flags === null) assert.equal(note, undefined, `${script}: ${note}`);
+      else {
+        assert.ok(note?.includes(flags), `${script}: ${JSON.stringify(d.notes)}`);
+        assert.match(note, /--test-file-command/);
+      }
+    } finally {
+      repo.cleanup();
+    }
+  }
+});
+
+test('--test-file-command is checked like the other flag values', async () => {
+  const repo = makeRepo({ 'package.json': pkgWith({ scripts: { test: 'jest' } }), '.github/workflows/ci.yml': ci('CI', 'pull_request') });
+  try {
+    for (const bad of ['npx jest\nmode: enforce','npx "jest"', 'npx jest {{x}}']) {
+      await assert.rejects(async () => detect(repo.dir, detectDeps(repo, { model: 'm', botLogin: 'bot', testFileCommand: bad })), /--test-file-command/, bad);
+    }
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test('--test-file-command overrides detection; an empty one is a usage error', async () => {
+  const repo = makeRepo({ 'package.json': pkgWith({ scripts: { test: 'jest' } }), '.github/workflows/ci.yml': ci('CI', 'pull_request') });
+  try {
+    const d = detect(repo.dir, detectDeps(repo, { model: 'm', botLogin: 'bot', testFileCommand: 'npx jest --runInBand' }));
+    assert.equal(d.testFileCommand, 'npx jest --runInBand');
+    await assert.rejects(async () => detect(repo.dir, detectDeps(repo, { model: 'm', botLogin: 'bot', testFileCommand: '  ' })), /--test-file-command must not be empty/);
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test('a repo with nothing to install and a pytest suite gets notes for the install command and the agent image', async () => {
+  const repo = makeRepo({ 'pyproject.toml': '[project]\nname = "app"\n', '.github/workflows/ci.yml': ci('CI', 'pull_request') });
+  try {
+    const d = detect(repo.dir, detectDeps(repo, { model: 'm', botLogin: 'bot', testCommand: 'python -m pytest' }));
+    assert.equal(d.installCommand, ':');
+    assert.equal(d.testFileCommand, 'python -m pytest -q');
+    assert.ok(d.notes.some((n) => /installs nothing before running tests.*--install-command/.test(n)), JSON.stringify(d.notes));
+    assert.ok(d.notes.some((n) => /MERGEPROOF_AGENT_IMAGE/.test(n)), JSON.stringify(d.notes));
+    // With a real install command the install note goes away.
+    const withInstall = detect(repo.dir, detectDeps(repo, { model: 'm', botLogin: 'bot', testCommand: 'python -m pytest', installCommand: 'pip install -e .' }));
+    assert.ok(!withInstall.notes.some((n) => /installs nothing/.test(n)));
+    // An explicit "install nothing" is the caller's choice, not a missing file.
+    const explicit = detect(repo.dir, detectDeps(repo, { model: 'm', botLogin: 'bot', testCommand: 'python -m pytest', installCommand: ':' }));
+    assert.equal(explicit.installCommand, ':');
+    assert.ok(!explicit.notes.some((n) => /no package.json or lockfile found/.test(n)));
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test('a lockfile init cannot install from is named, instead of claiming no lockfile exists', async () => {
+  const repo = makeRepo({ 'Cargo.lock': '', '.github/workflows/ci.yml': ci('CI', 'pull_request') });
+  try {
+    const d = detect(repo.dir, detectDeps(repo, { model: 'm', botLogin: 'bot', testCommand: 'cargo test' }));
+    assert.equal(d.installCommand, ':');
+    assert.ok(d.notes.some((n) => /found Cargo\.lock, which init does not install from/.test(n)), JSON.stringify(d.notes));
+    assert.ok(!d.notes.some((n) => /no package.json or lockfile found/.test(n)));
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test('init writes the detected testFileCommand into .mergeproof.json, and it parses', async () => {
+  const repo = makeRepo({ ...BASE, 'package.json': pkgWith({ scripts: { test: 'vitest run' } }) });
+  try {
+    const out = [];
+    await runInit(RUN, depsFor(repo, fakeGh(), out));
+    const cfg = parseConfig(readFileSync(join(repo.dir, '.mergeproof.json'), 'utf8'));
+    assert.equal(cfg.testFileCommand, 'npx vitest run');
+    assert.match(out.join('\n'), /note — testFileCommand set to "npx vitest run"/);
+    // The --test-file-command flag reaches the config too.
+    const repo2 = makeRepo(BASE);
+    try {
+      await runInit([...RUN, '--test-file-command', 'node --test --test-reporter=tap'], depsFor(repo2, fakeGh(), []));
+      assert.equal(JSON.parse(readFileSync(join(repo2.dir, '.mergeproof.json'), 'utf8')).testFileCommand, 'node --test --test-reporter=tap');
+    } finally {
+      repo2.cleanup();
+    }
+  } finally {
+    repo.cleanup();
+  }
+});
+
 test('detect keeps the default test globs and adds __tests__/** or spec/** only when nothing matches', async () => {
   const repo = makeRepo({ 'package.json': PKG, 'tests/x.test.mjs': '', '.github/workflows/ci.yml': ci('CI', 'pull_request') });
   const stray = makeRepo({ 'package.json': PKG, '.github/workflows/ci.yml': ci('CI', 'pull_request') });

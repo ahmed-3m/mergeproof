@@ -29,6 +29,7 @@ Usage:
   mergeproof init [--dry-run] [--yes] [--force] [--json]
                   [--agent <name>] [--model <name>] [--base-url <url>] [--bot-login <login>]
                   [--ci-workflow <name>] [--install-command <cmd>] [--test-command <cmd>]
+                  [--test-file-command <cmd>]
                                                   install mergeproof into this repo (M2)
   mergeproof dispatch <issue-number> --harness agy [--model <label>] [--vouch <digest>] [--dry-run]
                                                    run a local coding agent on an issue (maintainer machine; never the gate)
@@ -53,6 +54,7 @@ Options:
   --ci-workflow <name>            init: workflow whose PR CI the gate waits for (auto-detected)
   --install-command <cmd>         init: dependency install the gate job runs (auto-detected from the lockfile)
   --test-command <cmd>            init: test command for proof runs (auto-detected from scripts.test)
+  --test-file-command <cmd>       init: command that runs one test file (auto-detected: node --test, jest, vitest, mocha, pytest)
   --yes                           init: apply the remote changes without asking
 
 Exit codes: 0 MERGE, 3 RETRY, 4 HUMAN, 2 usage error, 1 other error`;

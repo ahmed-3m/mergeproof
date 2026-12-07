@@ -6,7 +6,7 @@ import { wrap } from './sandbox.mjs';
 import { SAFE_PATH } from '../tamper.mjs';
 
 // Test runner adapter. Results are per test file and come from exit codes, so
-// any runner works: `testFileCommand` runs one file (node --test, npx jest,
+// any runner works: `testFileCommand` runs one file (node --test, npx jest --runTestsByPath,
 // npx vitest run, pytest, go test, cargo test), `testCommand` runs the whole suite.
 //
 // Full-suite runs also report `count`, the number of test cases parsed from the

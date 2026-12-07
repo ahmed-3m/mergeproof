@@ -4,6 +4,11 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Ad-hoc runs from the Actions tab. A dispatched run does not satisfy a PR's
+  # required checks: when GitHub drops a pull_request trigger and the checks
+  # sit at "Waiting for status to be reported", push a commit or close and
+  # reopen the PR to raise a new pull_request event.
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -54,3 +59,18 @@ jobs:
           BIN="node_modules/@ahmed-3m/mergeproof/bin/mergeproof.mjs"
           test "$(node "$BIN" --version)" = "$(node -p "require('$GITHUB_WORKSPACE/package.json').version")"
           node "$BIN" --help
+
+  ci-ok:
+    # The single check branch protection requires: green only when every job
+    # above succeeded (a failed, skipped or cancelled job fails it), so adding
+    # or dropping a matrix entry never needs a branch-protection edit.
+    if: always()
+    needs: [test, package-smoke]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Every CI job succeeded
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "job results: $RESULTS"
+          for r in $RESULTS; do [ "$r" = success ] || exit 1; done
