@@ -259,13 +259,17 @@ test('runner flags a per-file run may need are named in a note; harmless ones ar
     // [scripts.test, expected testFileCommand, flags the note must name, or null for no note]
     ['node --experimental-strip-types --test', 'node --test', '--experimental-strip-types to node:test'],
     ['node --import tsx --test', 'node --test', '--import tsx to node:test'],
+    ['node --test --import tsx tests/', 'node --test', '--import tsx to node:test'],
     ['jest --config jest.unit.js', 'npx jest --runTestsByPath', '--config to jest'],
     ['vitest run --config vitest.unit.ts', 'npx vitest run', '--config to vitest'],
     ['jest --coverage --ci', 'npx jest --runTestsByPath', null],
+    ['node --experimental-vm-modules ./node_modules/.bin/jest --config jest.unit.js', 'npx jest --runTestsByPath', '--experimental-vm-modules --config to jest'],
+    ['npm run unit -- --config vitest.unit.ts', 'npx vitest run', '--config to vitest'],
+    ['npm run unit -- --coverage', 'npx vitest run', null],
     ['node --test', 'node --test', null],
   ];
   for (const [script, expected, flags] of cases) {
-    const repo = makeRepo({ 'package.json': pkgWith({ scripts: { test: script } }), '.github/workflows/ci.yml': ci('CI', 'pull_request') });
+    const repo = makeRepo({ 'package.json': pkgWith({ scripts: { test: script, unit: 'vitest run' } }), '.github/workflows/ci.yml': ci('CI', 'pull_request') });
     try {
       const d = detect(repo.dir, detectDeps(repo, { model: 'm', botLogin: 'bot' }));
       assert.equal(d.testFileCommand, expected, script);

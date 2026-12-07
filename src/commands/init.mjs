@@ -228,19 +228,29 @@ function looksLikeOptionalValue(token) {
   return /^\d+$/.test(token) || /^[^/\s]+:\d+$/.test(token);
 }
 
-/** `{ test: true }` when `--test` is a Node flag; otherwise the script path, if one was reached. */
+/**
+ * `{ test: true, flags }` when `--test` is a Node flag; otherwise the script
+ * path, if one was reached, with the Node flags before it and the script's own
+ * arguments after it.
+ */
 function nodeInvocation(args) {
   let i = 0;
   const flags = [];
   while (i < args.length) {
     const a = args[i];
-    if (a === '--') return { script: args[i + 1] ?? null };
+    if (a === '--') return { script: args[i + 1] ?? null, flags, rest: args.slice(i + 2) };
     if (a === '--test' || a.startsWith('--test=')) {
-      // Flags after --test (other than files) also reach every test file.
-      for (const rest of args.slice(i + 1)) if (rest.startsWith('-')) flags.push(rest);
+      // Flags after --test (other than files) also reach every test file; a
+      // flag's separate value (`--import tsx`) stays with it.
+      for (let j = i + 1; j < args.length; j++) {
+        const f = args[j];
+        if (!f.startsWith('-')) continue;
+        if (!f.includes('=') && NODE_VALUE_FLAGS.has(f) && j + 1 < args.length && !args[j + 1].startsWith('-')) flags.push(`${f} ${args[++j]}`);
+        else flags.push(f);
+      }
       return { test: true, flags };
     }
-    if (!a.startsWith('-')) return { script: a };
+    if (!a.startsWith('-')) return { script: a, flags, rest: args.slice(i + 1) };
     const name = a.includes('=') ? null : a;
     i += 1;
     if (name && NODE_VALUE_FLAGS.has(name) && i < args.length && !args[i].startsWith('-')) flags.push(`${a} ${args[i++]}`);
@@ -269,7 +279,9 @@ function recognize(bin, args, found) {
     if (inv.test) addRunner(found, 'node:test', inv.flags);
     else if (inv.script) {
       const scriptBin = basenameBin(inv.script);
-      if (scriptBin !== 'node' && scriptBin !== 'nodejs') recognize(scriptBin, [], found);
+      // `node --experimental-vm-modules ./node_modules/.bin/jest --config x`:
+      // both the Node flags and the script's flags reach the runner.
+      if (scriptBin !== 'node' && scriptBin !== 'nodejs') recognize(scriptBin, [...inv.flags, ...inv.rest], found);
     }
     return;
   }
@@ -310,7 +322,10 @@ function followPm(args, pkg, depth, found) {
   const body = pkg?.scripts?.[scriptName];
   if (typeof body === 'string' && depth < 2) {
     const inner = new Set();
-    for (const runner of runnersIn(body, pkg, depth + 1, inner)) addRunner(found, runner.name, inner.flags?.get(runner.name) ?? []);
+    // Flags after `--` are forwarded to the script; package-manager options before it are not.
+    const sep = args.indexOf('--');
+    const forwarded = sep === -1 ? [] : args.slice(sep + 1).filter((a) => a.startsWith('-'));
+    for (const runner of runnersIn(body, pkg, depth + 1, inner)) addRunner(found, runner.name, [...(inner.flags?.get(runner.name) ?? []), ...forwarded]);
     return;
   }
   if (binaryIfMissing) recognize(basenameBin(head), args.slice(i + 1), found);

@@ -4,8 +4,10 @@ on:
   push:
     branches: [main]
   pull_request:
-  # Manual re-run from the Actions tab, for when GitHub drops a pull_request
-  # trigger and the required checks sit at "Waiting for status to be reported".
+  # Ad-hoc runs from the Actions tab. A dispatched run does not satisfy a PR's
+  # required checks: when GitHub drops a pull_request trigger and the checks
+  # sit at "Waiting for status to be reported", push a commit or close and
+  # reopen the PR to raise a new pull_request event.
   workflow_dispatch:
 
 permissions:
