@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { existsSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { parseFlags } from '../args.mjs';
 import { UsageError } from '../errors.mjs';
@@ -353,25 +353,39 @@ export async function runCheck(argv, deps = defaultDeps) {
       reasons: (result?.proof?.reasons ?? []).slice(0, MAX_REASONS),
     });
   }
-  if (flags['verdict-out'] !== null) writeFileSync(`${resolve(deps.cwd(), flags['verdict-out'])}.landing`, landing ? 'yes\n' : 'no\n');
-  deps.print(flags.json ? JSON.stringify({ ...verdict, mode, merged, ...proofFields(result.proof) }, null, 2) : text);
+  if (flags['verdict-out'] !== null) {
+    const landingPath = `${resolve(deps.cwd(), flags['verdict-out'])}.landing`;
+    mkdirSync(dirname(landingPath), { recursive: true });
+    writeFileSync(landingPath, landing ? 'yes\n' : 'no\n');
+  }
+  const evidence = outsider ? outsiderFields(result) : proofFields(result.proof);
+  deps.print(flags.json ? JSON.stringify({ ...verdict, mode, merged, ...evidence }, null, 2) : text);
   return EXIT_CODES[verdict.verdict];
 }
 
 // Outsider evidence, not a merge verdict. Exit stays HUMAN so apply cannot
 // treat the run as mergeable. A green CI rollup does not hide a red head
 // suite, and a deps change that ran no tests is not reported as a proof.
+function outsiderHeld(result) {
+  const proof = result.proof;
+  return (result.tamperNotes?.length ?? 0) === 0 && proof?.ranTests === true && proof.ok === true && proof.headRed !== true;
+}
+
 function outsiderVerdict(result) {
   const tamper = result.tamperNotes ?? [];
   if (tamper.length > 0) return makeVerdict('HUMAN', { kind: result.kind, notes: tamper.slice(0, 3) });
-  const proof = result.proof;
-  if (proof?.ranTests === true && proof.ok === true && proof.headRed !== true) {
+  if (outsiderHeld(result)) {
     return makeVerdict('HUMAN', { kind: result.kind, notes: [{ ok: true, text: 'proof held; not merged' }] });
   }
-  const text = proof?.ranTests === false
-    ? 'no tests ran'
-    : proof?.headRed === true
-      ? 'head suite failed'
-      : (proof?.notes?.find((n) => n.ok === false)?.text ?? 'proof did not hold');
+  const proof = result.proof;
+  const text = proof?.ranTests === true
+    ? (proof?.notes?.find((n) => n.ok === false)?.text ?? (proof?.headRed === true ? 'head suite failed' : 'proof did not hold'))
+    : 'no tests ran';
   return makeVerdict('HUMAN', { kind: result.kind, notes: [{ ok: false, text }] });
+}
+
+function outsiderFields(result) {
+  if (outsiderHeld(result)) return { proven: true, reasons: [] };
+  const notes = outsiderVerdict(result).notes.filter((n) => n.ok === false).map((n) => n.text);
+  return { proven: false, reasons: notes.slice(0, MAX_NOTES) };
 }

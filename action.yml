@@ -98,12 +98,17 @@ runs:
         # check writes <verdict-out>.landing as yes or no. Missing file keeps
         # the historical apply route (a check that predates the file).
         landing=yes
+        verdict_out=""
         prev=""
         for a in "${argv[@]}"; do
-          if [ "$prev" = "--verdict-out" ] && [ -f "${a}.landing" ]; then
-            landing="$(tr -d '\r\n' < "${a}.landing")"
-          fi
+          case "$a" in
+            --verdict-out=*) verdict_out="${a#--verdict-out=}" ;;
+          esac
+          if [ "$prev" = "--verdict-out" ]; then verdict_out="$a"; fi
           prev="$a"
         done
+        if [ -n "$verdict_out" ] && [ -f "${verdict_out}.landing" ]; then
+          landing="$(tr -d '\r\n' < "${verdict_out}.landing")"
+        fi
         echo "landing=$landing" >> "$GITHUB_OUTPUT"
         exit "$code"

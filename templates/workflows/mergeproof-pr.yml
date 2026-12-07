@@ -139,8 +139,10 @@ jobs:
     outputs:
       # Empty when the pinned action predates this output. apply treats
       # anything except the explicit "no" as eligible, so an older action
-      # still lands agent verdicts.
-      landing: ${{ steps.gate.outputs.landing }}
+      # still lands agent verdicts. A usage error from an action that does
+      # not know --prove-outsider is retried without the flag, and that
+      # retry's landing wins.
+      landing: ${{ steps.gate-legacy.outputs.exit-code != '' && steps.gate-legacy.outputs.landing || steps.gate.outputs.landing }}
     permissions:
       contents: read
       pull-requests: read
@@ -212,19 +214,46 @@ jobs:
             --attempt ${{ needs.context.outputs.attempt }}
             ${{ needs.context.outputs.issue-args }}
             --ledger .mergeproof-ledger/ledger.json
-      - name: Fail on the gate's own errors (exit 1 or 2)
-        if: steps.gate.outputs.exit-code != '0' && steps.gate.outputs.exit-code != '3' && steps.gate.outputs.exit-code != '4'
+      - name: Gate — retry without --prove-outsider on an older action
+        id: gate-legacy
+        # Exit 2 is a usage error. An action pin from before this flag
+        # rejects it and would otherwise fail the job and skip apply.
+        # Any other exit is a real verdict or a real error: do not retry.
+        if: steps.gate.outputs.exit-code == '2' && needs.context.outputs.prove-outsider == '--prove-outsider'
+        continue-on-error: true
+        uses: ahmed-3m/mergeproof@v1
         env:
+          GH_TOKEN: ${{ github.token }}
+        with:
+          command: check
+          args: >-
+            ${{ needs.context.outputs.pr-url }}
+            --head ${{ needs.context.outputs.head-sha }}
+            --verdict-out ${{ runner.temp }}/verdict.json
+            --test-user mergeproof-tests
+            --agent ${{ needs.context.outputs.agent }}
+            --model ${{ needs.context.outputs.model }}
+            ${{ needs.context.outputs.skill-args }}
+            --attempt ${{ needs.context.outputs.attempt }}
+            ${{ needs.context.outputs.issue-args }}
+            --ledger .mergeproof-ledger/ledger.json
+      - name: Fail on the gate's own errors (exit 1 or 2)
+        # An exit 2 that the legacy retry already replaced is not a failure.
+        if: >-
+          (steps.gate-legacy.outputs.exit-code != '' && steps.gate-legacy.outputs.exit-code != '0' && steps.gate-legacy.outputs.exit-code != '3' && steps.gate-legacy.outputs.exit-code != '4') || (steps.gate-legacy.outputs.exit-code == '' && steps.gate.outputs.exit-code != '0' && steps.gate.outputs.exit-code != '3' && steps.gate.outputs.exit-code != '4')
+        env:
+          LEGACY: ${{ steps.gate-legacy.outputs.exit-code }}
           CODE: ${{ steps.gate.outputs.exit-code }}
         run: |
           set -euo pipefail
-          echo "::error::mergeproof check failed (exit $CODE)"
+          code="${LEGACY:-$CODE}"
+          echo "::error::mergeproof check failed (exit $code)"
           exit 1
       - name: Upload the verdict file for the apply job
         # Outsider proof and mode:off write landing=no and no verdict file.
         # apply must not start: it would re-read eligibility and could record
         # an outcome if the login became an agent between the two jobs.
-        if: ${{ !cancelled() && steps.gate.outputs.landing != 'no' }}
+        if: ${{ !cancelled() && (steps.gate-legacy.outputs.exit-code != '' && steps.gate-legacy.outputs.landing != 'no' || steps.gate-legacy.outputs.exit-code == '' && steps.gate.outputs.landing != 'no') }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: mergeproof-verdict

@@ -12,12 +12,12 @@ import { checksState, parsePrUrl } from '../src/adapters/gh.mjs';
 const URL = 'https://github.com/acme/app/pull/77';
 const GREEN = [{ name: 'test', status: 'COMPLETED', conclusion: 'SUCCESS' }];
 
-function fakeGh({ headSha, author = 'alice', headRef = 'agent/fix', isFork = false, title = 'fix: mul by 3' }) {
+function fakeGh({ headSha, author = 'alice', headRef = 'agent/fix', isFork = false, title = 'fix: mul by 3', checks = GREEN }) {
   return {
     parsePrUrl,
     getPullRequest: () => ({
       number: 77, url: URL, title, author, state: 'OPEN', headRef, headSha, baseRef: 'main',
-      labels: [], subjects: [title], isFork, mergeCommit: null, mergedAt: null, checks: GREEN,
+      labels: [], subjects: [title], isFork, mergeCommit: null, mergedAt: null, checks,
     }),
     getChecksStatus: () => checksState(GREEN),
     issueLabels: () => ['bug'],
@@ -211,11 +211,78 @@ test('an agent pull request still writes a verdict file when --prove-outsider is
   assert.ok(runs.length > 0);
 });
 
+test('--json uses the outsider evidence, not proof.ok', async () => {
+  const { repo, headSha } = setup(BUGFIX, 'fix: mul by 3');
+  const out = [];
+  const runs = [];
+  const d = deps(repo, fakeGh({ headSha }), out, runs);
+  const inner = d.runTests;
+  let full = 0;
+  d.runTests = (dir, opts) => {
+    const result = inner(dir, opts);
+    if (opts.only === null) {
+      full += 1;
+      if (full >= 2) return { passed: [], failed: ['suite'], count: 1 };
+    }
+    return result;
+  };
+  await runCheck(
+    [URL, '--prove-outsider', '--json', '--test-user', 'mergeproof-tests', '--verdict-out', join(repo.dir, 'verdict.json')],
+    d,
+  );
+  const body = JSON.parse(out[0]);
+  assert.equal(body.proven, false);
+  assert.match(body.reasons.join('\n'), /head suite failed|red on head|suite/);
+});
+
+test('a docs change with no CI that runs a green head suite holds', async () => {
+  const { repo, headSha } = setup({ 'README.md': 'docs\n' }, 'docs: note');
+  const out = [];
+  const runs = [];
+  const d = deps(repo, fakeGh({ headSha, title: 'docs: note', checks: [] }), out, runs);
+  d.runTests = (_dir, { only }) => {
+    runs.push(only);
+    return { passed: ['suite'], failed: [], count: 1 };
+  };
+  const code = await runCheck(
+    [URL, '--prove-outsider', '--test-user', 'mergeproof-tests', '--verdict-out', join(repo.dir, 'verdict.json')],
+    d,
+  );
+  assert.equal(code, 4);
+  assert.match(out.join('\n'), /proof held; not merged/);
+});
+
+test('a refactor whose base suite fails is not reported as no tests ran', async () => {
+  const { repo, headSha } = setup({ 'src/math.mjs': FIXED_MATH }, 'refactor: rename');
+  const out = [];
+  const runs = [];
+  const d = deps(repo, fakeGh({ headSha, title: 'refactor: rename' }), out, runs);
+  d.runTests = () => ({ passed: [], failed: ['suite'], count: 1 });
+  const code = await runCheck(
+    [URL, '--prove-outsider', '--test-user', 'mergeproof-tests', '--verdict-out', join(repo.dir, 'verdict.json')],
+    d,
+  );
+  assert.equal(code, 4);
+  assert.doesNotMatch(out.join('\n'), /no tests ran/);
+});
+
+test('a missing verdict directory still records landing', async () => {
+  const { repo, headSha } = setup(BUGFIX, 'fix: mul by 3');
+  const file = join(repo.dir, 'missing', 'verdict.json');
+  const code = await runCheck(
+    [URL, '--prove-outsider', '--verdict-out', file],
+    deps(repo, fakeGh({ headSha, isFork: true }), [], []),
+  );
+  assert.equal(code, 4);
+  assert.equal(readFileSync(`${file}.landing`, 'utf8'), 'no\n');
+});
+
 test('the automatic workflow passes --prove-outsider and dispatch does not', () => {
   const text = readFileSync(resolve('templates/workflows/mergeproof-pr.yml'), 'utf8');
   assert.match(text, /prove_outsider="--prove-outsider"/);
-  assert.match(text, /landing: \$\{\{ steps\.gate\.outputs\.landing \}\}/);
+  assert.match(text, /landing: \$\{\{ steps\.gate-legacy\.outputs\.exit-code != '' && steps\.gate-legacy\.outputs\.landing \|\| steps\.gate\.outputs\.landing \}\}/);
   assert.match(text, /needs\.gate\.outputs\.landing != 'no'/);
+  assert.match(text, /id: gate-legacy/);
   assert.doesNotMatch(text, /^ {2}pull_request:/m);
   const dispatchBranch = text.split('if [ "$EVENT_NAME" = "workflow_dispatch" ]; then')[1].split('else')[0];
   assert.doesNotMatch(dispatchBranch, /prove_outsider="--prove-outsider"/);
