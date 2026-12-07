@@ -162,16 +162,16 @@ test('detect derives testFileCommand from the runner the test command names', as
     // [package.json fields, --test-command or undefined, expected testFileCommand]
     [{ scripts: { test: 'node --test' } }, undefined, 'node --test'],
     [{ scripts: { test: 'node --experimental-strip-types --test tests/' } }, undefined, 'node --test'],
-    [{ scripts: { test: 'jest --coverage' } }, undefined, 'npx jest'],
+    [{ scripts: { test: 'jest --coverage' } }, undefined, 'npx jest --runTestsByPath'],
     [{ scripts: { test: 'vitest run' } }, undefined, 'npx vitest run'],
     [{ scripts: { test: 'vitest' } }, undefined, 'npx vitest run'],
     [{ scripts: { test: 'mocha "test/**/*.js"' } }, undefined, 'npx mocha'],
-    [{ scripts: { test: 'cross-env NODE_ENV=test ./node_modules/.bin/jest' } }, undefined, 'npx jest'],
+    [{ scripts: { test: 'cross-env NODE_ENV=test ./node_modules/.bin/jest' } }, undefined, 'npx jest --runTestsByPath'],
     // A Node option whose value is a separate argument does not hide --test,
     // even when jest is the only recognized dependency.
     [{ scripts: { test: 'node --require ./test/setup.cjs --test' }, devDependencies: { jest: '^30' } }, undefined, 'node --test'],
     [{ scripts: { test: 'node --test-reporter spec --require ./setup.cjs --test' } }, undefined, 'node --test'],
-    [{ scripts: { test: 'node --experimental-vm-modules ./node_modules/.bin/jest' } }, undefined, 'npx jest'],
+    [{ scripts: { test: 'node --experimental-vm-modules ./node_modules/.bin/jest' } }, undefined, 'npx jest --runTestsByPath'],
     // A runner name is the program, not an argument. The script `npm run` points at is still read.
     [{ scripts: { test: 'echo jest && npm run unit', unit: 'node --test' }, devDependencies: { jest: '^30' } }, undefined, 'node --test'],
     // npm run <script> is followed into package.json scripts.
@@ -183,14 +183,14 @@ test('detect derives testFileCommand from the runner the test command names', as
     [{ scripts: { test: 'vitest run' } }, 'pnpm --filter app test', 'npx vitest run'],
     [{ scripts: { test: 'vitest run' } }, 'cross-env CI=1 npm test', 'npx vitest run'],
     [{ scripts: { test: 'pnpm run --silent test:unit', 'test:unit': 'mocha' } }, undefined, 'npx mocha'],
-    [{ scripts: { test: 'yarn jest' } }, undefined, 'npx jest'],
+    [{ scripts: { test: 'yarn jest' } }, undefined, 'npx jest --runTestsByPath'],
     // --test-command is read the same way (the gap: --test-command pytest kept node --test).
     [{ scripts: { test: 'node --test' } }, 'python -m pytest', 'python -m pytest -q'],
     [{ scripts: { test: 'node --test' } }, 'pytest tests/', 'python -m pytest -q'],
     [{ scripts: { test: 'node --test' } }, 'vitest run', 'npx vitest run'],
     [{ scripts: { test: 'vitest run' } }, 'npm test', 'npx vitest run'],
     // A script that names no runner falls back to the dependencies.
-    [{ scripts: { test: './scripts/test.sh' }, devDependencies: { jest: '^30.0.0' } }, undefined, 'npx jest'],
+    [{ scripts: { test: './scripts/test.sh' }, devDependencies: { jest: '^30.0.0' } }, undefined, 'npx jest --runTestsByPath'],
   ];
   for (const [fields, testCommand, expected] of cases) {
     const repo = makeRepo({ 'package.json': pkgWith(fields), '.github/workflows/ci.yml': ci('CI', 'pull_request') });
@@ -251,6 +251,44 @@ test('the testFileCommand note names the command or the dependencies, whichever 
     fromCommand.cleanup();
     fromDeps.cleanup();
     hidden.cleanup();
+  }
+});
+
+test('runner flags a per-file run may need are named in a note; harmless ones are not', async () => {
+  const cases = [
+    // [scripts.test, expected testFileCommand, flags the note must name, or null for no note]
+    ['node --experimental-strip-types --test', 'node --test', '--experimental-strip-types to node:test'],
+    ['node --import tsx --test', 'node --test', '--import tsx to node:test'],
+    ['jest --config jest.unit.js', 'npx jest --runTestsByPath', '--config to jest'],
+    ['vitest run --config vitest.unit.ts', 'npx vitest run', '--config to vitest'],
+    ['jest --coverage --ci', 'npx jest --runTestsByPath', null],
+    ['node --test', 'node --test', null],
+  ];
+  for (const [script, expected, flags] of cases) {
+    const repo = makeRepo({ 'package.json': pkgWith({ scripts: { test: script } }), '.github/workflows/ci.yml': ci('CI', 'pull_request') });
+    try {
+      const d = detect(repo.dir, detectDeps(repo, { model: 'm', botLogin: 'bot' }));
+      assert.equal(d.testFileCommand, expected, script);
+      const note = d.notes.find((n) => /also passes/.test(n));
+      if (flags === null) assert.equal(note, undefined, `${script}: ${note}`);
+      else {
+        assert.ok(note?.includes(flags), `${script}: ${JSON.stringify(d.notes)}`);
+        assert.match(note, /--test-file-command/);
+      }
+    } finally {
+      repo.cleanup();
+    }
+  }
+});
+
+test('--test-file-command is checked like the other flag values', async () => {
+  const repo = makeRepo({ 'package.json': pkgWith({ scripts: { test: 'jest' } }), '.github/workflows/ci.yml': ci('CI', 'pull_request') });
+  try {
+    for (const bad of ['npx jest\nmode: enforce','npx "jest"', 'npx jest {{x}}']) {
+      await assert.rejects(async () => detect(repo.dir, detectDeps(repo, { model: 'm', botLogin: 'bot', testFileCommand: bad })), /--test-file-command/, bad);
+    }
+  } finally {
+    repo.cleanup();
   }
 });
 

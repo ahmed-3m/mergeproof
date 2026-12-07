@@ -113,7 +113,7 @@ Optional `.mergeproof.json` in the repo root. It is always read from the **base 
 |---|---|---|
 | `mode` | `shadow` | `shadow` reports only; `enforce` merges on `MERGE`; `off` always says `HUMAN` and writes nothing. |
 | `testCommand` | `npm test` | Runs the full suite. |
-| `testFileCommand` | `node --test` | Runs one test file (appended as the last argument). Must match your runner, e.g. `npx jest`, `npx vitest run` or `python -m pytest -q`, or every new test fails its proof. |
+| `testFileCommand` | `node --test` | Runs one test file (appended as the last argument). Must match your runner, e.g. `npx jest --runTestsByPath`, `npx vitest run` or `python -m pytest -q`, or every new test fails its proof. |
 | `paths.tests` | `test/**`, `tests/**`, `**/*.test.*`, … | Globs that find your tests. The proof needs them to match your suite. |
 | `agents.logins` | none | Logins of your agent accounts. Until you add one, no PR is gated. |
 | `agents.identities` | none | Login → `{ agent, model }`: each agent login gets its own trust bucket, overriding the workflow's flags. |
