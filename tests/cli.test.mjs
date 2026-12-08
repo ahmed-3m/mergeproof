@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 
@@ -33,9 +33,41 @@ test('<command> --help prints usage and exits 0 without running the command', ()
     assert.match(res.stdout, /Usage:/);
     assert.equal(res.stderr, '');
   }
-  // Anywhere else it stays an unknown flag: a gate run never exits 0 by accident.
+  // Anywhere else it is parsed like any other argument, never as help.
   const later = run(['check', 'https://github.com/o/r/pull/1', '--help']);
   assert.equal(later.status, 2);
+});
+
+test('the action refuses args that start with --help or -h instead of reporting exit 0 (MERGE)', () => {
+  // Run the action's real "Run mergeproof" script, dedented out of action.yml.
+  const action = readFileSync(resolve('action.yml'), 'utf8').replace(/\r\n/g, '\n');
+  const step = action.slice(action.indexOf('name: Run mergeproof'));
+  const body = step.slice(step.indexOf('run: |\n') + 'run: |\n'.length).split('\n    - name:')[0];
+  const script = body
+    .split('\n')
+    .map((line) => line.replace(/^ {8}/, ''))
+    .join('\n');
+  const dir = mkdtempSync(join(tmpdir(), 'mp-action-help-'));
+  try {
+    for (const first of ['--help', '-h']) {
+      const output = join(dir, `out${first}`);
+      const res = spawnSync('bash', ['-c', script], {
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          MERGEPROOF_COMMAND: 'check',
+          MERGEPROOF_ARGS: `${first} https://github.com/o/r/pull/1`,
+          GITHUB_ACTION_PATH: resolve('.'),
+          GITHUB_OUTPUT: output,
+        },
+      });
+      assert.equal(res.status, 2, `${first}: ${res.stderr}`);
+      assert.doesNotMatch(res.stdout, /Usage:/, 'the CLI never ran');
+      assert.equal(readFileSync(output, 'utf8'), 'exit-code=2\nlanding=no\n');
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('unknown command exits with the usage code', () => {
