@@ -26,6 +26,18 @@ test('no arguments and --help print usage', () => {
   }
 });
 
+test('<command> --help prints usage and exits 0 without running the command', () => {
+  for (const args of [['init', '--help'], ['check', '-h'], ['sync', '--help']]) {
+    const res = run(args);
+    assert.equal(res.status, 0, args.join(' '));
+    assert.match(res.stdout, /Usage:/);
+    assert.equal(res.stderr, '');
+  }
+  // Anywhere else it stays an unknown flag: a gate run never exits 0 by accident.
+  const later = run(['check', 'https://github.com/o/r/pull/1', '--help']);
+  assert.equal(later.status, 2);
+});
+
 test('unknown command exits with the usage code', () => {
   const res = run(['explode']);
   assert.equal(res.status, 2);
