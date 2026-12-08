@@ -26,7 +26,7 @@ Because the gate uses plain, deterministic code instead of an LLM, the agent bei
 - **Safe by default:** new installs run in `shadow` mode (report only, merge nothing).
 - **Every same-repo pull request can be proved.** The automatic gate runs the proof for an author who is not an agent and does not merge them. A fork is not proved: the workflow that runs the proof is the default branch's copy, and GitHub does not attach a fork pull request to that run. Only an in-repo agent whose proof held, in `enforce`, with trust for that kind, is merged.
 - **Trust is earned:** per kind, per agent and model, from past outcomes. A revert takes it away.
-- **Zero dependencies.** Node.js >= 18.17. MIT. Status: v1.0.0.
+- **Zero dependencies.** Node.js >= 18.17. MIT. Status: v1.1.0.
 
 ## How it works
 
@@ -113,7 +113,7 @@ Optional `.mergeproof.json` in the repo root. It is always read from the **base 
 |---|---|---|
 | `mode` | `shadow` | `shadow` reports only; `enforce` merges on `MERGE`; `off` always says `HUMAN` and writes nothing. |
 | `testCommand` | `npm test` | Runs the full suite. |
-| `testFileCommand` | `node --test` | Runs one test file (appended as the last argument). Must match your runner, e.g. `npx jest --runTestsByPath`, `npx vitest run` or `python -m pytest -q`, or every new test fails its proof. |
+| `testFileCommand` | `node --test` | Runs one test file, appended as the last argument unless the command places it with `{file}`, `{dir}`, `{stem}` or `{goTests}` ([details](docs/architecture.md#config-mergeproofjson)). Must match your runner, e.g. `npx jest --runTestsByPath`, `npx vitest run` or `python -m pytest -q`, or every new test fails its proof. `init` sets it for you. |
 | `paths.tests` | `test/**`, `tests/**`, `**/*.test.*`, … | Globs that find your tests. The proof needs them to match your suite. |
 | `agents.logins` | none | Logins of your agent accounts. Until you add one, no PR is gated. |
 | `agents.identities` | none | Login → `{ agent, model }`: each agent login gets its own trust bucket, overriding the workflow's flags. |
@@ -145,7 +145,7 @@ Use the action `ahmed-3m/mergeproof@v1` ([action.yml](action.yml)). Inputs: `com
 | Workflow | What it does |
 |---|---|
 | `mergeproof-issue.yml` | An issue from an allowlisted author, or one a writer labels `agent`, runs `mergeproof loop`: up to `MERGEPROOF_ROUNDS` rounds of coding, each self-checked with `check --local`, unproven reasons fed back — then the PR. |
-| `mergeproof-pr.yml` | After CI: a read-only gate job, then an apply job. `RETRY` re-runs the agent (up to 3 attempts). |
+| `mergeproof-pr.yml` | After CI: a read-only gate job, then an apply job. `RETRY` re-runs the agent (up to 3 attempts). A same-repo PR from a person also gets its proof run and reported in the gate log, never merged; fork PRs never run tests. |
 | `mergeproof-sync.yml` | Nightly ledger sync. |
 | `mergeproof-roadmap.yml` | When `ROADMAP.md` changes: opens proposed issues for its `ready` items. |
 
