@@ -1,0 +1,14 @@
+{
+  "name": "mergeproof",
+  "owner": {
+    "name": "ahmed-3m"
+  },
+  "description": "mergeproof's Claude Code plugin: agent playbooks, the check --local preflight and the install command.",
+  "plugins": [
+    {
+      "name": "mergeproof",
+      "source": "./",
+      "description": "Agent side of mergeproof: per-kind playbooks, the check --local preflight before gh pr create, and /mergeproof:init."
+    }
+  ]
+}

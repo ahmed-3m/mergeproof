@@ -9,7 +9,7 @@ A release is a semver tag on `main`. [`.github/workflows/release.yml`](../.githu
 
 ## Cutting a release
 
-1. On a branch, bump the version in `package.json` and `src/version.mjs` (`tests/structure.test.mjs` checks they match), and rename `## [Unreleased]` in `CHANGELOG.md` to `## [x.y.z] - YYYY-MM-DD` above a new, empty `## [Unreleased]`.
+1. On a branch, bump the version in `package.json`, `src/version.mjs` and `.claude-plugin/plugin.json` (`tests/structure.test.mjs` and `tests/plugin.test.mjs` check they match), and rename `## [Unreleased]` in `CHANGELOG.md` to `## [x.y.z] - YYYY-MM-DD` above a new, empty `## [Unreleased]`.
 2. Merge that PR once CI passes (the `package-smoke` job installs the packed tarball and runs the bin).
 3. Tag the merge commit and push the tag. That push publishes:
 
