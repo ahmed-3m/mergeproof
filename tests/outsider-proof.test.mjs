@@ -314,6 +314,28 @@ test('an off gate --json report does not invent a proof reason', async () => {
   assert.equal(runs.length, 0);
 });
 
+test('an off gate without --prove-outsider still writes its HUMAN verdict file (1.0.0 workflows run apply)', async () => {
+  const { repo, headSha } = setup(BUGFIX, 'fix: mul by 3');
+  repo.write({
+    '.mergeproof.json': JSON.stringify({
+      mode: 'off',
+      testCommand: 'node --test',
+      testFileCommand: 'node --test',
+      agents: { logins: ['agent-bot'], branchPrefixes: ['agent/'] },
+    }),
+  });
+  repo.commit('chore: turn mergeproof off');
+  const out = [];
+  const runs = [];
+  const verdictPath = join(repo.dir, 'verdict.json');
+  await runCheck([URL, '--json', '--verdict-out', verdictPath], deps(repo, fakeGh({ headSha }), out, runs));
+  assert.equal(runs.length, 0);
+  const file = JSON.parse(readFileSync(verdictPath, 'utf8'));
+  assert.equal(file.verdict, 'HUMAN');
+  assert.equal(file.proven, false);
+  assert.equal(readFileSync(`${verdictPath}.landing`, 'utf8'), 'no\n');
+});
+
 test('the automatic workflow passes --prove-outsider and dispatch does not', () => {
   const text = readFileSync(resolve('templates/workflows/mergeproof-pr.yml'), 'utf8');
   assert.match(text, /prove_outsider="--prove-outsider"/);
