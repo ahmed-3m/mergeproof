@@ -90,14 +90,14 @@ test('opensPullRequest finds gh pr create run as a command, and nothing else', (
 });
 
 test('findPullRequest reads the cd targets and the --base of the PR command', () => {
-  assert.deepEqual(findPullRequest('cd a && cd ../b && gh pr create --base release'), { cds: ['a', '../b'], base: 'release', baseUnknown: null, unknown: null });
+  assert.deepEqual(findPullRequest('cd a && cd ../b && gh pr create --base release'), { cds: ['a', '../b'], base: 'release', head: null, repo: null, unknown: null, movesHead: null });
   assert.equal(findPullRequest('gh pr create -B dev').base, 'dev');
   assert.equal(findPullRequest('gh pr create --base=dev').base, 'dev');
   assert.deepEqual(findPullRequest('(cd a); gh pr create').cds, [], 'a subshell cd does not carry');
   assert.deepEqual(findPullRequest('cd a | true; gh pr create').cds, [], 'nor one in a pipeline');
   assert.deepEqual(findPullRequest('cd a & gh pr create').cds, [], 'nor one in the background');
   // Nothing a subshell does (cd, an unknown) reaches the parent shell.
-  assert.deepEqual(findPullRequest('(cd "$X"); gh pr create'), { cds: [], base: null, baseUnknown: null, unknown: null });
+  assert.deepEqual(findPullRequest('(cd "$X"); gh pr create'), { cds: [], base: null, head: null, repo: null, unknown: null, movesHead: null });
   assert.deepEqual(findPullRequest('echo `cd a`; gh pr create').cds, []);
   assert.deepEqual(findPullRequest('x=$(cd a && pwd); gh pr create').cds, []);
   assert.deepEqual(findPullRequest('(cd a || cd b); gh pr create').unknown, null);
@@ -107,7 +107,7 @@ test('findPullRequest reads the cd targets and the --base of the PR command', ()
   assert.equal(findPullRequest('cd - && gh pr create').unknown, 'cd -');
   // gh keeps the last --base, and so does the reader.
   assert.equal(findPullRequest('gh pr create --base main -B release').base, 'release');
-  assert.deepEqual(findPullRequest('gh pr create --base main --base "$B"'), { cds: [], base: null, baseUnknown: '--base $B', unknown: null });
+  assert.deepEqual(findPullRequest('gh pr create --base main --base "$B"'), { cds: [], base: null, head: null, repo: null, unknown: '--base $B', movesHead: null });
   // A `cd` that may or may not have run makes the directory unknown.
   for (const cmd of ['cd ../b || cd ../a && gh pr create', 'cd b || true; gh pr create', 'cd b && make || gh pr create', 'false || cd b && gh pr create']) {
     assert.equal(findPullRequest(cmd).unknown, 'a cd joined by ||', cmd);
@@ -116,7 +116,22 @@ test('findPullRequest reads the cd targets and the --base of the PR command', ()
     assert.equal(findPullRequest(cmd).unknown, null, cmd);
   }
   assert.equal(findPullRequest('cd "$DIR" && gh pr create').unknown, 'cd $DIR');
-  assert.equal(findPullRequest('gh pr create --base "$B"').baseUnknown, '--base $B');
+  assert.equal(findPullRequest('gh pr create --base "$B"').unknown, '--base $B');
+  // Option values are consumed whole, as gh reads them; short switches cluster.
+  assert.equal(findPullRequest("gh pr create --title '-Bdev' --base release").base, 'release');
+  assert.equal(findPullRequest('gh pr create -t -Bdev').base, null);
+  assert.equal(findPullRequest('gh pr create -dB release').base, 'release');
+  assert.equal(findPullRequest('gh pr create -fBrelease').base, 'release');
+  assert.deepEqual(findPullRequest('gh pr create --head agent/b -R o/r'), { cds: [], base: null, head: 'agent/b', repo: 'o/r', unknown: null, movesHead: null });
+  // A command substitution in double quotes still runs; quoted text in it does not.
+  assert.notEqual(findPullRequest('url="$(gh pr create --fill)"'), null);
+  assert.notEqual(findPullRequest('echo "x `gh pr create`"'), null);
+  assert.equal(findPullRequest('echo "$(echo gh pr create)"'), null);
+  assert.equal(findPullRequest("echo \"$(cat <<'EOF'\ngh pr create\nEOF\n)\""), null);
+  // An earlier git command that can move HEAD is named; a push is not.
+  assert.equal(findPullRequest("git add -A && git commit -m 'fix: x' && git push && gh pr create").movesHead, 'git commit');
+  assert.equal(findPullRequest('git -C . checkout x; gh pr create').movesHead, 'git checkout');
+  assert.equal(findPullRequest('git push -u origin HEAD && gh pr create').movesHead, null);
 });
 
 const bash = (command, cwd) => ({ tool_name: 'Bash', tool_input: { command }, cwd });
@@ -202,11 +217,14 @@ test('preflight checks the repository and base the PR command targets', (t) => {
   const dir = other.dir.replace(/\\/g, '/');
 
   // The hook runs before the user approves the command, so it never runs
-  // tests in a repository the line `cd`s into: not from a non-agent checkout
-  // into an agent repo, nor the reverse. Both fail open.
+  // tests in a repository the line `cd`s into. From a non-agent checkout it
+  // stays silent (the session is not eligible); from an agent branch into
+  // another repo it fails open and says why.
   const outside = { decision: 'none', warning: 'mergeproof preflight skipped: gh pr create runs outside this session\'s repository' };
-  assert.deepEqual(preflight(bash(`cd '${dir}' && gh pr create --fill`, home.dir), deps), outside);
+  assert.deepEqual(preflight(bash(`cd '${dir}' && gh pr create --fill`, home.dir), deps), { decision: 'none' });
   assert.deepEqual(preflight(bash(`cd '${home.dir.replace(/\\/g, '/')}' && gh pr create`, other.dir), deps), outside);
+  // Eligibility comes before any warning: a non-agent session stays silent.
+  assert.deepEqual(preflight(bash('gh pr create --base "$B"', home.dir), deps), { decision: 'none' });
   assert.equal(checks.length, 0);
   // A `cd` that stays inside the session's repository is followed.
   assert.equal(preflight(bash('cd src && gh pr create --fill', other.dir), deps).decision, 'deny');
@@ -218,15 +236,33 @@ test('preflight checks the repository and base the PR command targets', (t) => {
   assert.deepEqual(checks[1].args.slice(-2), ['--base', 'release']);
   const missing = preflight(bash('gh pr create -B nope', other.dir), deps);
   assert.equal(missing.decision, 'none');
-  assert.match(missing.warning, /no local ref for base nope/);
+  assert.match(missing.warning, /no local ref nope for base nope/);
 
   // A directory or base the line computes at run time: fail open, say why.
-  const dynamic = preflight(bash('cd "$REPO" && gh pr create', home.dir), deps);
+  const dynamic = preflight(bash('cd "$REPO" && gh pr create', other.dir), deps);
   assert.deepEqual(dynamic, { decision: 'none', warning: 'mergeproof preflight skipped: cannot resolve cd $REPO before it runs' });
   // So is a `cd` that may or may not have run.
   const either = preflight(bash('cd src || cd .. && gh pr create', other.dir), deps);
   assert.deepEqual(either, { decision: 'none', warning: 'mergeproof preflight skipped: cannot resolve a cd joined by || before it runs' });
+
+  // Anything that makes the check judge another commit, branch or repository.
+  const skipped = (cmd) => preflight(bash(cmd, other.dir), deps).warning;
+  assert.match(skipped("git commit -m 'fix: x' && gh pr create --fill"), /git commit runs before gh pr create/);
+  assert.match(skipped('gh pr create --head agent/other'), /--head agent\/other is not the checked-out branch agent\/bugfix-7-x/);
+  assert.match(skipped('gh pr create --repo upstream/x'), /--repo upstream\/x: cannot tell which remote/);
   assert.equal(checks.length, 2);
+  // An explicit --head naming the checked-out branch is fine.
+  assert.equal(preflight(bash('gh pr create --head me:agent/bugfix-7-x', other.dir), deps).decision, 'deny');
+
+  // With several remotes, --base is looked up on the one gh resolves.
+  runProcess('git', ['remote', 'add', 'origin', 'https://example.invalid/fork.git'], { cwd: other.dir });
+  runProcess('git', ['remote', 'add', 'upstream', 'https://example.invalid/main.git'], { cwd: other.dir });
+  assert.match(skipped('gh pr create --base release'), /cannot tell which remote --base release is on/);
+  runProcess('git', ['config', 'remote.upstream.gh-resolved', 'base'], { cwd: other.dir });
+  assert.match(skipped('gh pr create --base release'), /no local ref upstream\/release/);
+  runProcess('git', ['update-ref', 'refs/remotes/upstream/release', 'main'], { cwd: other.dir });
+  preflight(bash('gh pr create --base release', other.dir), deps);
+  assert.deepEqual(checks.at(-1).args.slice(-2), ['--base', 'upstream/release']);
 });
 
 test('main: bad stdin is ignored, decisions become hook JSON, warnings exit 1 on stderr', (t) => {

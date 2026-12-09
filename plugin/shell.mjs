@@ -58,8 +58,17 @@ export function splitCommands(line) {
         if (s[i] === '\\' && i + 1 < s.length && '"\\$`\n'.includes(s[i + 1])) {
           if (s[i + 1] !== '\n') w.text += s[i + 1];
           i += 2;
+        } else if ((s[i] === '$' && s[i + 1] === '(' && s[i + 2] !== '(') || s[i] === '`') {
+          // A command substitution inside quotes still runs: read its
+          // commands as a subshell, ahead of the command it feeds.
+          const open = s[i] === '`' ? 1 : 2;
+          const end = substitutionEnd(s, i + open, s[i] === '`');
+          commands.push({ words: [], sep: '(' }, ...splitCommands(s.slice(i + open, end)), { words: [], sep: ')' });
+          w.dynamic = true;
+          w.text += s.slice(i, end + 1);
+          i = end + 1;
         } else {
-          if (s[i] === '$' || s[i] === '`') w.dynamic = true;
+          if (s[i] === '$') w.dynamic = true;
           w.text += s[i++];
         }
       }
@@ -129,24 +138,55 @@ export function splitCommands(line) {
   return commands;
 }
 
+// Where a `$( ... )` (or a backtick substitution) that starts at `from` ends:
+// the index of its closing `)` or backtick, or the end of the line.
+function substitutionEnd(s, from, backtick) {
+  let depth = 1;
+  let i = from;
+  while (i < s.length) {
+    const c = s[i];
+    if (c === '\\') i += 2;
+    else if (backtick) {
+      if (c === '`') return i;
+      i++;
+    } else if (c === "'") {
+      const end = s.indexOf("'", i + 1);
+      i = end === -1 ? s.length : end + 1;
+    } else if (c === '"') {
+      i++;
+      while (i < s.length && s[i] !== '"') i += s[i] === '\\' ? 2 : 1;
+      i++;
+    } else {
+      if (c === '(') depth++;
+      if (c === ')' && --depth === 0) return i;
+      i++;
+    }
+  }
+  return s.length;
+}
+
 /**
  * The `gh pr create` (or `gh pr new`) the line runs, or null:
- *   { cds: [dir, ...], base, unknown }
- * `cds` are the `cd`/`pushd` targets that run before it in the same shell,
- * in order; `base` is its --base/-B value or null; `unknown` names what could
- * not be read for sure (a dynamic `cd` or base), or is null.
+ *   { cds, base, head, repo, unknown, movesHead }
+ * `cds` are the `cd`/`pushd` targets that run before it in the same shell, in
+ * order. `base`, `head` and `repo` are its --base, --head and --repo values
+ * (the last of each, as in gh) or null. `unknown` names what could not be
+ * read for sure (a dynamic `cd`, a `cd` joined by `||`, a dynamic flag
+ * value), or is null. `movesHead` names an earlier `git` command that can
+ * move HEAD before the PR opens (`git commit`, `git checkout`, ...), or is null.
  */
 export function findPullRequest(line) {
   if (typeof line !== 'string') return null;
   const stack = [];
   let cds = [];
   let unknown = null;
+  let movesHead = null; // a subshell's commit is still a commit: never restored
   let prevSep = null;
-  // Within one and-or list (up to `;`, a newline or a parenthesis), a `cd`
-  // next to an `||` may or may not have run: `cd ../b || cd ../a && ...`.
+  // Within one and-or list (up to `;`, a newline or a subshell), a `cd` next
+  // to an `||` may or may not have run: `cd ../b || cd ../a && ...`.
   let listCd = false;
   let listOr = false;
-  const LIST_END = new Set([';', '\n', '&', '(', ')', '`', null]);
+  const LIST_END = new Set([';', '\n', '&', null]);
   let inTick = false;
   for (const { words, sep } of splitCommands(line)) {
     const before = prevSep;
@@ -166,7 +206,10 @@ export function findPullRequest(line) {
         else cds.push(target.text);
       } else if (cmd && /(^|[/\\])gh(\.exe)?$/i.test(cmd.text) && args[0]?.text === 'pr' && ['create', 'new'].includes(args[1]?.text)) {
         if (listCd && listOr) unknown ??= 'a cd joined by ||';
-        return { cds, ...baseOf(args.slice(2)), unknown };
+        const flags = createFlags(args.slice(2));
+        return { cds, base: flags.base, head: flags.head, repo: flags.repo, unknown: unknown ?? flags.unknown, movesHead };
+      } else if (cmd && cmd.text === 'git') {
+        movesHead ??= headMover(args);
       }
     }
     if (sep === '||') listOr = true;
@@ -175,12 +218,15 @@ export function findPullRequest(line) {
       listCd = listOr = false;
     }
     // `( ... )`, `$( ... )` and backticks run in a subshell: whatever they
-    // change (directory, unknowns) is gone when they end.
+    // change (directory, unknowns, the list around them) is gone when they end.
     const opens = sep === '(' || (sep === '`' && !inTick);
     const closes = sep === ')' || (sep === '`' && inTick);
     if (sep === '`') inTick = !inTick;
-    if (opens) stack.push({ cds: [...cds], unknown });
-    if (closes && stack.length > 0) ({ cds, unknown } = stack.pop());
+    if (opens) {
+      stack.push({ cds: [...cds], unknown, listCd, listOr });
+      listCd = listOr = false;
+    }
+    if (closes && stack.length > 0) ({ cds, unknown, listCd, listOr } = stack.pop());
   }
   return null;
 }
@@ -196,20 +242,61 @@ function cdTarget(args) {
   return null;
 }
 
-// gh keeps the last --base/-B given, so the last one wins here too.
-function baseOf(words) {
-  let found = { base: null, baseUnknown: null };
-  for (let j = 0; j < words.length; j++) {
-    const t = words[j].text;
-    let value = null;
-    if (t === '--') break;
-    if (t === '--base' || t === '-B') value = words[++j] ?? null;
-    else if (t.startsWith('--base=')) value = { ...words[j], text: t.slice(7) };
-    else if (/^-B./.test(t)) value = { ...words[j], text: t.slice(2).replace(/^=/, '') };
-    else continue;
-    if (!value || !value.text) found = { base: null, baseUnknown: '--base with no value' };
-    else if (value.dynamic) found = { base: null, baseUnknown: `--base ${value.text}` };
-    else found = { base: value.text, baseUnknown: null };
+// git subcommands that can move HEAD, so a check run before them would judge
+// a commit the pull request will not have.
+const HEAD_MOVERS = new Set(['commit', 'merge', 'rebase', 'reset', 'checkout', 'switch', 'pull', 'cherry-pick', 'revert', 'am', 'stash']);
+const GIT_VALUE_OPTIONS = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--exec-path', '--config-env']);
+
+function headMover(args) {
+  for (let j = 0; j < args.length; j++) {
+    const t = args[j].text;
+    if (GIT_VALUE_OPTIONS.has(t)) j++;
+    else if (!t.startsWith('-')) return HEAD_MOVERS.has(t) ? `git ${t}` : null;
   }
-  return found;
+  return null;
+}
+
+// gh pr create's options that take a value; every other option is a switch.
+const LONG_VALUE = new Set(['title', 'body', 'body-file', 'base', 'head', 'repo', 'assignee', 'label', 'milestone', 'project', 'reviewer', 'template', 'recover']);
+const SHORT_VALUE = { t: 'title', b: 'body', F: 'body-file', B: 'base', H: 'head', R: 'repo', a: 'assignee', l: 'label', m: 'milestone', p: 'project', r: 'reviewer', T: 'template' };
+const WANTED = new Set(['base', 'head', 'repo']);
+
+/**
+ * --base, --head and --repo of `gh pr create`, read the way gh reads its
+ * flags: option values are consumed whole (a `--title -Bdev` is a title), and
+ * the last of each flag wins.
+ */
+export function createFlags(words) {
+  const out = { base: null, head: null, repo: null, unknown: null };
+  const seen = {};
+  const take = (name, value) => {
+    if (WANTED.has(name)) seen[name] = value ?? { text: '', dynamic: false };
+  };
+  for (let j = 0; j < words.length; j++) {
+    const { text: t, dynamic } = words[j];
+    if (t === '--') break;
+    if (t.startsWith('--')) {
+      const eq = t.indexOf('=');
+      const name = eq === -1 ? t.slice(2) : t.slice(2, eq);
+      if (!LONG_VALUE.has(name)) continue;
+      take(name, eq === -1 ? words[++j] : { text: t.slice(eq + 1), dynamic });
+    } else if (t.startsWith('-') && t.length > 1) {
+      // A cluster of short switches, maybe ending in one that takes a value.
+      for (let k = 1; k < t.length; k++) {
+        const name = SHORT_VALUE[t[k]];
+        if (!name) continue;
+        const rest = t.slice(k + 1).replace(/^=/, '');
+        take(name, rest ? { text: rest, dynamic } : words[++j]);
+        break;
+      }
+    }
+  }
+  for (const name of WANTED) {
+    const value = seen[name];
+    if (!value) continue;
+    if (!value.text) out.unknown ??= `--${name} with no value`;
+    else if (value.dynamic) out.unknown ??= `--${name} ${value.text}`;
+    else out[name] = value.text;
+  }
+  return out;
 }

@@ -73,26 +73,13 @@ export function preflight(input, deps = defaultDeps) {
   if (input?.tool_name !== 'Bash') return { decision: 'none' };
   const pr = findPullRequest(input?.tool_input?.command);
   if (!pr) return { decision: 'none' };
-  // Never judge one repository's PR by another's verdict: when the line's
-  // directory or base cannot be read for sure, let it through.
-  const unknown = pr.unknown ?? pr.baseUnknown;
-  if (unknown) return { decision: 'none', warning: `mergeproof preflight skipped: cannot resolve ${unknown} before it runs` };
   const sessionCwd = typeof input.cwd === 'string' && input.cwd ? input.cwd : process.cwd();
 
+  // Eligibility first, all on the session's own repository: outside a
+  // mergeproof repo, with mode off or off an agent branch the hook stays silent.
   const top = deps.run('git', ['rev-parse', '--show-toplevel'], { cwd: sessionCwd });
   if (top.code !== 0) return { decision: 'none' };
   const root = top.stdout.trim();
-
-  // The hook runs before the user approves the command, and check --local runs
-  // the repo's tests. So it only ever runs them in the session's own
-  // repository: a `cd` elsewhere (another clone, a nested repo) is left alone.
-  if (pr.cds.length > 0) {
-    const dir = targetDir(sessionCwd, pr.cds);
-    const inside = isInside(dir, root) && deps.run('git', ['rev-parse', '--show-toplevel'], { cwd: dir });
-    if (!inside || inside.code !== 0 || !samePath(inside.stdout.trim(), root)) {
-      return { decision: 'none', warning: 'mergeproof preflight skipped: gh pr create runs outside this session\'s repository' };
-    }
-  }
   if (!deps.exists(join(root, CONFIG_FILE))) return { decision: 'none' };
 
   let config;
@@ -108,13 +95,38 @@ export function preflight(input, deps = defaultDeps) {
   const prefixes = config.agents.branchPrefixes;
   if (prefixes.length > 0 && !prefixes.some((p) => branch.startsWith(p))) return { decision: 'none' };
 
-  // `gh pr create --base X` targets origin's X: check against that same base.
+  // From here on, whenever the check might judge something other than the
+  // pull request this line opens, let the command through and say why.
+  const skip = (why) => ({ decision: 'none', warning: `mergeproof preflight skipped: ${why}` });
+  if (pr.unknown) return skip(`cannot resolve ${pr.unknown} before it runs`);
+
+  // The hook runs before the user approves the command, and check --local runs
+  // the repo's tests. So it only ever runs them in the session's own
+  // repository: a `cd` elsewhere (another clone, a nested repo) is left alone.
+  if (pr.cds.length > 0) {
+    const dir = targetDir(sessionCwd, pr.cds);
+    const inside = isInside(dir, root) && deps.run('git', ['rev-parse', '--show-toplevel'], { cwd: dir });
+    if (!inside || inside.code !== 0 || !samePath(inside.stdout.trim(), root)) {
+      return skip('gh pr create runs outside this session\'s repository');
+    }
+  }
+  // The check reads HEAD now; a commit earlier in the line would change it.
+  if (pr.movesHead) return skip(`${pr.movesHead} runs before gh pr create in the same command; run gh pr create on its own to get the preflight`);
+  if (pr.head !== null && pr.head.split(':').pop() !== branch) return skip(`gh pr create --head ${pr.head} is not the checked-out branch ${branch}`);
+  if (pr.repo !== null) return skip(`gh pr create --repo ${pr.repo}: cannot tell which remote it targets`);
+
+  // `gh pr create --base X` targets X on the repository gh resolves: the only
+  // remote, or the one `gh repo set-default` marked.
   const args = [BIN, 'check', '--local', '--json'];
   if (pr.base !== null) {
-    const ref = [`origin/${pr.base}`, pr.base].find(
-      (r) => deps.run('git', ['rev-parse', '--verify', '--quiet', `${r}^{commit}`], { cwd: root }).code === 0,
-    );
-    if (!ref) return { decision: 'none', warning: `mergeproof preflight skipped: no local ref for base ${pr.base}; fetch it first` };
+    const remotes = deps.run('git', ['remote'], { cwd: root }).stdout.split('\n').map((r) => r.trim()).filter(Boolean);
+    const marked = remotes.find((r) => deps.run('git', ['config', '--get', `remote.${r}.gh-resolved`], { cwd: root }).stdout.trim() === 'base');
+    const remote = marked ?? (remotes.length === 1 ? remotes[0] : null);
+    if (remotes.length > 1 && !remote) return skip(`cannot tell which remote --base ${pr.base} is on; run gh repo set-default`);
+    const ref = remote ? `${remote}/${pr.base}` : pr.base;
+    if (deps.run('git', ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`], { cwd: root }).code !== 0) {
+      return skip(`no local ref ${ref} for base ${pr.base}; fetch it first`);
+    }
     args.push('--base', ref);
   }
   const res = deps.run(deps.node, args, { cwd: root, timeoutMs: CHECK_TIMEOUT_MS });
