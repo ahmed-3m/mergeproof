@@ -9,22 +9,35 @@
 // unexpected (not a git repo, no config, check could not run) lets the
 // command through.
 import { existsSync } from 'node:fs';
-import { join } from 'node:path';
+import { homedir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { runProcess } from '../src/adapters/process.mjs';
 import { CONFIG_FILE, loadConfig } from '../src/config.mjs';
+import { findPullRequest } from './shell.mjs';
 
 const BIN = fileURLToPath(new URL('../bin/mergeproof.mjs', import.meta.url));
 // The same bound loop.mjs gives check --local; hooks.json allows 20 minutes.
 export const CHECK_TIMEOUT_MS = 19 * 60 * 1000;
 const MAX_REASONS = 3;
 
-// `gh pr create` (or its alias `gh pr new`) anywhere in a shell line, also
-// after `cd x &&`, `;` or a subshell.
-const PR_CREATE = /(?:^|[\s;&|(`])gh\s+pr\s+(?:create|new)(?=\s|$|[;&|)`])/;
-
+// Whether the line runs `gh pr create` (or its alias `gh pr new`) as a
+// command: also after `cd x &&`, `;` or in a subshell, never as an argument,
+// inside quotes or in a heredoc body.
 export function opensPullRequest(command) {
-  return typeof command === 'string' && PR_CREATE.test(command);
+  return findPullRequest(command) !== null;
+}
+
+// Where the PR command runs: the hook's cwd, then each `cd` before it. Git
+// Bash on Windows writes drives as /c/...
+function targetDir(cwd, cds) {
+  let dir = cwd;
+  for (const raw of cds) {
+    let d = raw === '~' || raw.startsWith('~/') ? homedir() + raw.slice(1) : raw;
+    if (process.platform === 'win32') d = d.replace(/^\/([a-zA-Z])(?=\/|$)/, '$1:');
+    dir = resolve(dir, d);
+  }
+  return dir;
 }
 
 export const defaultDeps = {
@@ -42,8 +55,14 @@ export const defaultDeps = {
  *   { decision: 'none', warning }              preflight could not run; fail open
  */
 export function preflight(input, deps = defaultDeps) {
-  if (input?.tool_name !== 'Bash' || !opensPullRequest(input?.tool_input?.command)) return { decision: 'none' };
-  const cwd = typeof input.cwd === 'string' && input.cwd ? input.cwd : process.cwd();
+  if (input?.tool_name !== 'Bash') return { decision: 'none' };
+  const pr = findPullRequest(input?.tool_input?.command);
+  if (!pr) return { decision: 'none' };
+  // Never judge one repository's PR by another's verdict: when the line's
+  // directory or base cannot be read for sure, let it through.
+  const unknown = pr.unknown ?? pr.baseUnknown;
+  if (unknown) return { decision: 'none', warning: `mergeproof preflight skipped: cannot tell what ${unknown} refers to` };
+  const cwd = targetDir(typeof input.cwd === 'string' && input.cwd ? input.cwd : process.cwd(), pr.cds);
 
   const top = deps.run('git', ['rev-parse', '--show-toplevel'], { cwd });
   if (top.code !== 0) return { decision: 'none' };
@@ -63,7 +82,16 @@ export function preflight(input, deps = defaultDeps) {
   const prefixes = config.agents.branchPrefixes;
   if (prefixes.length > 0 && !prefixes.some((p) => branch.startsWith(p))) return { decision: 'none' };
 
-  const res = deps.run(deps.node, [BIN, 'check', '--local', '--json'], { cwd: root, timeoutMs: CHECK_TIMEOUT_MS });
+  // `gh pr create --base X` targets origin's X: check against that same base.
+  const args = [BIN, 'check', '--local', '--json'];
+  if (pr.base !== null) {
+    const ref = [`origin/${pr.base}`, pr.base].find(
+      (r) => deps.run('git', ['rev-parse', '--verify', '--quiet', `${r}^{commit}`], { cwd: root }).code === 0,
+    );
+    if (!ref) return { decision: 'none', warning: `mergeproof preflight skipped: no local ref for base ${pr.base}; fetch it first` };
+    args.push('--base', ref);
+  }
+  const res = deps.run(deps.node, args, { cwd: root, timeoutMs: CHECK_TIMEOUT_MS });
   let json = null;
   try {
     json = JSON.parse(res.stdout);

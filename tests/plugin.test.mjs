@@ -8,6 +8,7 @@ import { resolve } from 'node:path';
 import { createRepo, testFile, FIXED_MATH } from './fixtures/repo.mjs';
 import { runProcess } from '../src/adapters/process.mjs';
 import { opensPullRequest, preflight, main, defaultDeps, CHECK_TIMEOUT_MS } from '../plugin/preflight.mjs';
+import { findPullRequest } from '../plugin/shell.mjs';
 
 const json = (p) => JSON.parse(readFileSync(resolve(p), 'utf8'));
 const PKG = json('package.json');
@@ -56,13 +57,45 @@ test('every plugin command has a description and calls the bundled CLI', () => {
   assert.match(init, /Never add `--yes`/, 'remote changes (variables, secrets) stay with the user');
 });
 
-test('opensPullRequest finds gh pr create in a shell line, and nothing else', () => {
-  for (const cmd of ['gh pr create', 'gh pr create --fill', 'cd repo && gh pr create -t x', 'git push; gh  pr new', '(gh pr create)']) {
-    assert.equal(opensPullRequest(cmd), true, cmd);
-  }
-  for (const cmd of ['gh pr view 3', 'gh pr list', 'echo gh pr created', 'mygh pr create', 'gh pr createx', null, undefined, 42]) {
-    assert.equal(opensPullRequest(cmd), false, String(cmd));
-  }
+test('opensPullRequest finds gh pr create run as a command, and nothing else', () => {
+  const runs = [
+    'gh pr create',
+    'gh pr create --fill',
+    'cd repo && gh pr create -t x',
+    'git push; gh  pr new',
+    '(gh pr create)',
+    'GH_TOKEN=x gh pr create',
+    'git push 2>&1 && gh pr create --fill 2>&1 | tail',
+    'gh pr create --title x --body "$(cat <<\'EOF\'\nbody\nEOF\n)"',
+    'echo `gh pr create`',
+  ];
+  for (const cmd of runs) assert.equal(opensPullRequest(cmd), true, cmd);
+  const doesNot = [
+    'gh pr view 3',
+    'gh pr list',
+    'echo gh pr created',
+    'mygh pr create',
+    'gh pr createx',
+    // An argument, quoted text or a heredoc body is not a command.
+    'echo gh pr create',
+    'echo "usage: gh pr create --fill"',
+    'git commit -m "run gh pr create"',
+    "cat > doc.md <<'EOF'\ngh pr create --fill\nEOF",
+    '# gh pr create',
+    null,
+    undefined,
+    42,
+  ];
+  for (const cmd of doesNot) assert.equal(opensPullRequest(cmd), false, String(cmd));
+});
+
+test('findPullRequest reads the cd targets and the --base of the PR command', () => {
+  assert.deepEqual(findPullRequest('cd a && cd ../b && gh pr create --base release'), { cds: ['a', '../b'], base: 'release', baseUnknown: null, unknown: null });
+  assert.equal(findPullRequest('gh pr create -B dev').base, 'dev');
+  assert.equal(findPullRequest('gh pr create --base=dev').base, 'dev');
+  assert.deepEqual(findPullRequest('(cd a); gh pr create').cds, [], 'a subshell cd does not carry');
+  assert.equal(findPullRequest('cd "$DIR" && gh pr create').unknown, 'cd $DIR');
+  assert.equal(findPullRequest('gh pr create --base "$B"').baseUnknown, '--base $B');
 });
 
 const bash = (command, cwd) => ({ tool_name: 'Bash', tool_input: { command }, cwd });
@@ -130,6 +163,42 @@ test('preflight fails open when check --local cannot run', (t) => {
   const res = preflight(bash('gh pr create', repo.dir), deps);
   assert.equal(res.decision, 'none');
   assert.equal(res.warning, 'mergeproof preflight could not run check --local: boom');
+});
+
+test('preflight checks the repository and base the PR command targets', (t) => {
+  const home = createRepo(); // stays on main: not an agent branch
+  const other = createRepo();
+  t.after(() => (home.cleanup(), other.cleanup()));
+  other.branch('agent/bugfix-7-x');
+  runProcess('git', ['branch', 'release', 'main'], { cwd: other.dir });
+  const otherRoot = runProcess('git', ['rev-parse', '--show-toplevel'], { cwd: other.dir }).stdout.trim();
+  const checks = [];
+  const retry = JSON.stringify({ verdict: 'RETRY', kind: 'bugfix', notes: [], proven: false, reasons: ['weak'] });
+  const deps = {
+    ...defaultDeps,
+    run: (cmd, args, opts) => (args.includes('--local') ? (checks.push({ args, cwd: opts.cwd }), { code: 3, stdout: retry, stderr: '' }) : runProcess(cmd, args, opts)),
+  };
+  const dir = other.dir.replace(/\\/g, '/');
+
+  // From a non-agent checkout, `cd` into the agent repo: that repo is checked.
+  assert.equal(preflight(bash(`cd '${dir}' && gh pr create --fill`, home.dir), deps).decision, 'deny');
+  assert.equal(resolve(checks[0].cwd), resolve(otherRoot));
+  assert.ok(!checks[0].args.includes('--base'), 'no --base: check uses the default base');
+  // And the reverse: an agent repo's verdict never applies to a PR opened elsewhere.
+  assert.deepEqual(preflight(bash(`cd '${home.dir.replace(/\\/g, '/')}' && gh pr create`, other.dir), deps), { decision: 'none' });
+  assert.equal(checks.length, 1);
+
+  // An explicit base is the base check --local compares against.
+  preflight(bash('gh pr create --base release', other.dir), deps);
+  assert.deepEqual(checks[1].args.slice(-2), ['--base', 'release']);
+  const missing = preflight(bash('gh pr create -B nope', other.dir), deps);
+  assert.equal(missing.decision, 'none');
+  assert.match(missing.warning, /no local ref for base nope/);
+
+  // A directory or base the line computes at run time: fail open, say why.
+  const dynamic = preflight(bash('cd "$REPO" && gh pr create', home.dir), deps);
+  assert.deepEqual(dynamic, { decision: 'none', warning: 'mergeproof preflight skipped: cannot tell what cd $REPO refers to' });
+  assert.equal(checks.length, 2);
 });
 
 test('main: bad stdin is ignored, decisions become hook JSON, warnings exit 1 on stderr', (t) => {

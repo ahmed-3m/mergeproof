@@ -16,7 +16,7 @@ The proof runs the test suite several times in temporary worktrees, so give the 
 
 Read the JSON: `verdict`, `kind`, `notes` (failures first), `proven` and `reasons`.
 
-- **`proven: true`**: the proof held, and the change is ready for a pull request. A `HUMAN` verdict here only means this kind has not earned trust yet for this agent and model. That is expected and nothing to fix.
+- **`proven: true`**: the proof held, and the change is ready for a pull request. A `HUMAN` verdict can still follow, and its failing notes say why: usually this kind has not earned trust yet for this agent and model, which is expected and nothing to fix; or the change touches a path the repo keeps for human review (`paths.humanOnly`). Tell the user which one it is, so they know a human must review this pull request.
 - **`verdict: "RETRY"`**: the proof is weak, for example a new test that already passes on the base. Fix what `reasons` names, commit, and run this again.
 - **`verdict: "HUMAN"` with `proven: false`**: tampering, or a change the gate never merges on its own. Examples: an existing test edited, renamed or deleted; a gate or agent-instruction file changed; a dependency change; a diff over 300 lines. Explain the failing notes to the user. Never delete, skip or weaken a test to get past them.
 
