@@ -96,6 +96,13 @@ test('findPullRequest reads the cd targets and the --base of the PR command', ()
   assert.deepEqual(findPullRequest('(cd a); gh pr create').cds, [], 'a subshell cd does not carry');
   assert.deepEqual(findPullRequest('cd a | true; gh pr create').cds, [], 'nor one in a pipeline');
   assert.deepEqual(findPullRequest('cd a & gh pr create').cds, [], 'nor one in the background');
+  // A `cd` that may or may not have run makes the directory unknown.
+  for (const cmd of ['cd ../b || cd ../a && gh pr create', 'cd b || true; gh pr create', 'cd b && make || gh pr create', 'false || cd b && gh pr create']) {
+    assert.equal(findPullRequest(cmd).unknown, 'a cd joined by ||', cmd);
+  }
+  for (const cmd of ['git push || true; cd b && gh pr create', 'cd b && gh pr create || echo failed']) {
+    assert.equal(findPullRequest(cmd).unknown, null, cmd);
+  }
   assert.equal(findPullRequest('cd "$DIR" && gh pr create').unknown, 'cd $DIR');
   assert.equal(findPullRequest('gh pr create --base "$B"').baseUnknown, '--base $B');
 });
@@ -203,7 +210,10 @@ test('preflight checks the repository and base the PR command targets', (t) => {
 
   // A directory or base the line computes at run time: fail open, say why.
   const dynamic = preflight(bash('cd "$REPO" && gh pr create', home.dir), deps);
-  assert.deepEqual(dynamic, { decision: 'none', warning: 'mergeproof preflight skipped: cannot tell what cd $REPO refers to' });
+  assert.deepEqual(dynamic, { decision: 'none', warning: 'mergeproof preflight skipped: cannot resolve cd $REPO before it runs' });
+  // So is a `cd` that may or may not have run.
+  const either = preflight(bash('cd src || cd .. && gh pr create', other.dir), deps);
+  assert.deepEqual(either, { decision: 'none', warning: 'mergeproof preflight skipped: cannot resolve a cd joined by || before it runs' });
   assert.equal(checks.length, 2);
 });
 

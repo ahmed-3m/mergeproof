@@ -76,7 +76,7 @@ export function preflight(input, deps = defaultDeps) {
   // Never judge one repository's PR by another's verdict: when the line's
   // directory or base cannot be read for sure, let it through.
   const unknown = pr.unknown ?? pr.baseUnknown;
-  if (unknown) return { decision: 'none', warning: `mergeproof preflight skipped: cannot tell what ${unknown} refers to` };
+  if (unknown) return { decision: 'none', warning: `mergeproof preflight skipped: cannot resolve ${unknown} before it runs` };
   const sessionCwd = typeof input.cwd === 'string' && input.cwd ? input.cwd : process.cwd();
 
   const top = deps.run('git', ['rev-parse', '--show-toplevel'], { cwd: sessionCwd });

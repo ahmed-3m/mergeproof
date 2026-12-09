@@ -142,27 +142,36 @@ export function findPullRequest(line) {
   let cds = [];
   let unknown = null;
   let prevSep = null;
+  // Within one and-or list (up to `;`, a newline or a parenthesis), a `cd`
+  // next to an `||` may or may not have run: `cd ../b || cd ../a && ...`.
+  let listCd = false;
+  let listOr = false;
+  const LIST_END = new Set([';', '\n', '&', '(', ')', null]);
   for (const { words, sep } of splitCommands(line)) {
     const before = prevSep;
     prevSep = sep;
-    if (words.length === 0) {
-      if (sep === '(') stack.push([...cds]);
-      if (sep === ')') cds = stack.pop() ?? cds;
-      continue;
+    if (before === '||') listOr = true;
+    if (words.length > 0) {
+      let k = 0;
+      while (k < words.length && (PREFIXES.has(words[k].text) || ASSIGNMENT.test(words[k].text))) k++;
+      const [cmd, ...args] = words.slice(k);
+      // A `cd` in a pipeline or in the background runs in a subshell: it moves nothing.
+      const ownShell = before !== '|' && sep !== '|' && sep !== '&';
+      if (cmd && (cmd.text === 'cd' || cmd.text === 'pushd') && ownShell) {
+        listCd = true;
+        const target = args.find((w) => !/^-[LPe@]*$/.test(w.text) || w.text === '-');
+        if (!target) cds.push('~');
+        else if (target.dynamic || target.text === '-' || /^~[^/]/.test(target.text)) unknown ??= `cd ${target.text}`;
+        else cds.push(target.text);
+      } else if (cmd && /(^|[/\\])gh(\.exe)?$/i.test(cmd.text) && args[0]?.text === 'pr' && ['create', 'new'].includes(args[1]?.text)) {
+        if (listCd && listOr) unknown ??= 'a cd joined by ||';
+        return { cds, ...baseOf(args.slice(2)), unknown };
+      }
     }
-    let k = 0;
-    while (k < words.length && (PREFIXES.has(words[k].text) || ASSIGNMENT.test(words[k].text))) k++;
-    const [cmd, ...args] = words.slice(k);
-    // A `cd` in a pipeline or in the background runs in a subshell: it moves nothing.
-    const ownShell = before !== '|' && sep !== '|' && sep !== '&';
-    if (cmd && (cmd.text === 'cd' || cmd.text === 'pushd')) {
-      if (!ownShell) continue;
-      const target = args.find((w) => !/^-[LPe@]*$/.test(w.text) || w.text === '-');
-      if (!target) cds.push('~');
-      else if (target.dynamic || target.text === '-' || /^~[^/]/.test(target.text)) unknown ??= `cd ${target.text}`;
-      else cds.push(target.text);
-    } else if (cmd && /(^|[/\\])gh(\.exe)?$/i.test(cmd.text) && args[0]?.text === 'pr' && ['create', 'new'].includes(args[1]?.text)) {
-      return { cds, ...baseOf(args.slice(2)), unknown };
+    if (sep === '||') listOr = true;
+    if (LIST_END.has(sep)) {
+      if (listCd && listOr) unknown ??= 'a cd joined by ||';
+      listCd = listOr = false;
     }
     if (sep === '(') stack.push([...cds]);
     if (sep === ')') cds = stack.pop() ?? cds;
