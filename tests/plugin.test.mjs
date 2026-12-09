@@ -119,6 +119,15 @@ test('findPullRequest reads the cd targets and the --base of the PR command', ()
   for (const cmd of ['git push || true; cd b && gh pr create', 'cd b && gh pr create || echo failed']) {
     assert.equal(findPullRequest(cmd).unknown, null, cmd);
   }
+  // So does one after && in a list that ends before the PR: it may be skipped.
+  for (const cmd of ['true && cd ../b; false && cd ../a; gh pr create', 'make && cd b\ngh pr create']) {
+    assert.equal(findPullRequest(cmd).unknown, 'a cd after && that may not have run', cmd);
+  }
+  // In the PR's own list, gh runs only if the cd did.
+  assert.deepEqual(findPullRequest('make && cd b && gh pr create').cds, ['b']);
+  assert.equal(findPullRequest('make && cd b && gh pr create').unknown, null);
+  // A list sent to the background runs in a subshell: its cd moves nothing.
+  assert.deepEqual(findPullRequest('cd a && make & gh pr create'), { cds: [], base: null, head: null, repo: null, unknown: null, movesHead: null });
   assert.equal(findPullRequest('cd "$DIR" && gh pr create').unknown, 'cd $DIR');
   assert.equal(findPullRequest('gh pr create --base "$B"').unknown, '--base $B');
   // Option values are consumed whole, as gh reads them; short switches cluster.
@@ -136,6 +145,9 @@ test('findPullRequest reads the cd targets and the --base of the PR command', ()
   assert.equal(findPullRequest("git add -A && git commit -m 'fix: x' && git push && gh pr create").movesHead, 'git commit');
   assert.equal(findPullRequest('git -C . checkout x; gh pr create').movesHead, 'git checkout');
   assert.equal(findPullRequest('git push -u origin HEAD && gh pr create').movesHead, null);
+  // git run by its path is still git.
+  assert.equal(findPullRequest("/usr/bin/git commit -m 'fix: x' && gh pr create --fill").movesHead, 'git commit');
+  assert.equal(findPullRequest('C:\\\\Git\\\\cmd\\\\git.exe reset --hard; gh pr create').movesHead, 'git reset');
 });
 
 const bash = (command, cwd) => ({ tool_name: 'Bash', tool_input: { command }, cwd });
@@ -252,11 +264,13 @@ test('preflight checks the repository and base the PR command targets', (t) => {
   // Anything that makes the check judge another commit, branch or repository.
   const skipped = (cmd) => preflight(bash(cmd, other.dir), deps).warning;
   assert.match(skipped("git commit -m 'fix: x' && gh pr create --fill"), /git commit runs before gh pr create/);
-  assert.match(skipped('gh pr create --head agent/other'), /--head agent\/other is not the checked-out branch agent\/bugfix-7-x/);
+  // gh does not push with --head, so even the checked-out branch's name (or
+  // another owner's branch of that name) may not hold this HEAD on GitHub.
+  for (const head of ['agent/other', 'agent/bugfix-7-x', 'me:agent/bugfix-7-x']) {
+    assert.match(skipped(`gh pr create --head ${head}`), /--head .* opens the branch as it is on GitHub/, head);
+  }
   assert.match(skipped('gh pr create --repo upstream/x'), /--repo upstream\/x: cannot tell which remote/);
   assert.equal(checks.length, 2);
-  // An explicit --head naming the checked-out branch is fine.
-  assert.equal(preflight(bash('gh pr create --head me:agent/bugfix-7-x', other.dir), deps).decision, 'deny');
 
   // With several remotes, --base is looked up on the one gh resolves.
   runProcess('git', ['remote', 'add', 'origin', 'https://example.invalid/fork.git'], { cwd: other.dir });
@@ -267,6 +281,14 @@ test('preflight checks the repository and base the PR command targets', (t) => {
   runProcess('git', ['update-ref', 'refs/remotes/upstream/release', 'main'], { cwd: other.dir });
   preflight(bash('gh pr create --base release', other.dir), deps);
   assert.deepEqual(checks.at(-1).args.slice(-2), ['--base', 'upstream/release']);
+  // A fork's only remote, resolved by gh to its parent repository: the base is
+  // on a repository no local remote tracks.
+  runProcess('git', ['remote', 'remove', 'upstream'], { cwd: other.dir });
+  runProcess('git', ['update-ref', 'refs/remotes/origin/release', 'main'], { cwd: other.dir });
+  runProcess('git', ['config', 'remote.origin.gh-resolved', 'parent-owner/main'], { cwd: other.dir });
+  const before = checks.length;
+  assert.match(skipped('gh pr create --base release'), /gh resolves the base repository to parent-owner\/main/);
+  assert.equal(checks.length, before);
 });
 
 test('main: bad stdin is ignored, decisions become hook JSON, warnings exit 1 on stderr', (t) => {

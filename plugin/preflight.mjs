@@ -112,15 +112,22 @@ export function preflight(input, deps = defaultDeps) {
   }
   // The check reads HEAD now; a commit earlier in the line would change it.
   if (pr.movesHead) return skip(`${pr.movesHead} runs before gh pr create in the same command; run gh pr create on its own to get the preflight`);
-  if (pr.head !== null && pr.head.split(':').pop() !== branch) return skip(`gh pr create --head ${pr.head} is not the checked-out branch ${branch}`);
+  // With --head, gh does not push: the pull request gets whatever that branch
+  // (maybe in another owner's repository) holds on GitHub, not this HEAD.
+  if (pr.head !== null) return skip(`gh pr create --head ${pr.head} opens the branch as it is on GitHub, which may not be this HEAD`);
   if (pr.repo !== null) return skip(`gh pr create --repo ${pr.repo}: cannot tell which remote it targets`);
 
   // `gh pr create --base X` targets X on the repository gh resolves: the only
-  // remote, or the one `gh repo set-default` marked.
+  // remote, or the one `gh repo set-default` marked. A gh-resolved that names
+  // a repository (OWNER/REPO, say a fork's parent) points gh at a repository
+  // no local remote may track, so that case is skipped.
   const args = [BIN, 'check', '--local', '--json'];
   if (pr.base !== null) {
     const remotes = deps.run('git', ['remote'], { cwd: root }).stdout.split('\n').map((r) => r.trim()).filter(Boolean);
-    const marked = remotes.find((r) => deps.run('git', ['config', '--get', `remote.${r}.gh-resolved`], { cwd: root }).stdout.trim() === 'base');
+    const resolved = remotes.map((r) => deps.run('git', ['config', '--get', `remote.${r}.gh-resolved`], { cwd: root }).stdout.trim());
+    const other = resolved.find((v) => v !== '' && v !== 'base');
+    if (other) return skip(`gh resolves the base repository to ${other}, which may not be a local remote`);
+    const marked = remotes.find((_, j) => resolved[j] === 'base');
     const remote = marked ?? (remotes.length === 1 ? remotes[0] : null);
     if (remotes.length > 1 && !remote) return skip(`cannot tell which remote --base ${pr.base} is on; run gh repo set-default`);
     const ref = remote ? `${remote}/${pr.base}` : pr.base;

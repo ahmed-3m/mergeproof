@@ -185,9 +185,13 @@ export function findPullRequest(line) {
   let movesHead = null; // a subshell's commit is still a commit: never restored
   let prevSep = null;
   // Within one and-or list (up to `;`, a newline or a subshell), a `cd` next
-  // to an `||` may or may not have run: `cd ../b || cd ../a && ...`.
+  // to an `||` may or may not have run: `cd ../b || cd ../a && ...`. So may a
+  // `cd` after `&&` in a list that ends before the PR: `false && cd ../a; ...`.
+  // (Within the PR's own list, `x && cd a && gh ...` reaches gh only via the cd.)
   let listCd = false;
   let listOr = false;
+  let listCondCd = false;
+  let listStart = 0; // cds.length when the list began: `... &` runs it in a subshell
   const LIST_END = new Set([';', '\n', '&', null]);
   let inTick = false;
   for (const { words, sep } of splitCommands(line)) {
@@ -202,6 +206,7 @@ export function findPullRequest(line) {
       const ownShell = before !== '|' && sep !== '|' && sep !== '&';
       if (cmd && (cmd.text === 'cd' || cmd.text === 'pushd') && ownShell) {
         listCd = true;
+        if (before === '&&' || before === '||') listCondCd = true;
         const target = cdTarget(args);
         if (!target) cds.push('~');
         else if (target.dynamic || target.text === '-' || /^~[^/]/.test(target.text)) unknown ??= `cd ${target.text}`;
@@ -210,14 +215,17 @@ export function findPullRequest(line) {
         if (listCd && listOr) unknown ??= 'a cd joined by ||';
         const flags = createFlags(args.slice(2));
         return { cds, base: flags.base, head: flags.head, repo: flags.repo, unknown: unknown ?? flags.unknown, movesHead };
-      } else if (cmd && cmd.text === 'git') {
+      } else if (cmd && /(^|[/\\])git(\.exe)?$/i.test(cmd.text)) {
         movesHead ??= headMover(args);
       }
     }
     if (sep === '||') listOr = true;
     if (LIST_END.has(sep)) {
-      if (listCd && listOr) unknown ??= 'a cd joined by ||';
-      listCd = listOr = false;
+      if (sep === '&') cds.length = listStart; // the whole list ran in the background
+      else if (listCd && listOr) unknown ??= 'a cd joined by ||';
+      else if (listCondCd) unknown ??= 'a cd after && that may not have run';
+      listCd = listOr = listCondCd = false;
+      listStart = cds.length;
     }
     // `( ... )`, `$( ... )` and backticks run in a subshell: whatever they
     // change (directory, unknowns, the list around them) is gone when they end.
@@ -225,10 +233,11 @@ export function findPullRequest(line) {
     const closes = sep === ')' || (sep === '`' && inTick);
     if (sep === '`') inTick = !inTick;
     if (opens) {
-      stack.push({ cds: [...cds], unknown, listCd, listOr });
-      listCd = listOr = false;
+      stack.push({ cds: [...cds], unknown, listCd, listOr, listCondCd, listStart });
+      listCd = listOr = listCondCd = false;
+      listStart = cds.length;
     }
-    if (closes && stack.length > 0) ({ cds, unknown, listCd, listOr } = stack.pop());
+    if (closes && stack.length > 0) ({ cds, unknown, listCd, listOr, listCondCd, listStart } = stack.pop());
   }
   return null;
 }
