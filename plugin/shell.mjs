@@ -146,7 +146,8 @@ export function findPullRequest(line) {
   // next to an `||` may or may not have run: `cd ../b || cd ../a && ...`.
   let listCd = false;
   let listOr = false;
-  const LIST_END = new Set([';', '\n', '&', '(', ')', null]);
+  const LIST_END = new Set([';', '\n', '&', '(', ')', '`', null]);
+  let inTick = false;
   for (const { words, sep } of splitCommands(line)) {
     const before = prevSep;
     prevSep = sep;
@@ -159,7 +160,7 @@ export function findPullRequest(line) {
       const ownShell = before !== '|' && sep !== '|' && sep !== '&';
       if (cmd && (cmd.text === 'cd' || cmd.text === 'pushd') && ownShell) {
         listCd = true;
-        const target = args.find((w) => !/^-[LPe@]*$/.test(w.text) || w.text === '-');
+        const target = cdTarget(args);
         if (!target) cds.push('~');
         else if (target.dynamic || target.text === '-' || /^~[^/]/.test(target.text)) unknown ??= `cd ${target.text}`;
         else cds.push(target.text);
@@ -173,23 +174,42 @@ export function findPullRequest(line) {
       if (listCd && listOr) unknown ??= 'a cd joined by ||';
       listCd = listOr = false;
     }
-    if (sep === '(') stack.push([...cds]);
-    if (sep === ')') cds = stack.pop() ?? cds;
+    // `( ... )`, `$( ... )` and backticks run in a subshell: whatever they
+    // change (directory, unknowns) is gone when they end.
+    const opens = sep === '(' || (sep === '`' && !inTick);
+    const closes = sep === ')' || (sep === '`' && inTick);
+    if (sep === '`') inTick = !inTick;
+    if (opens) stack.push({ cds: [...cds], unknown });
+    if (closes && stack.length > 0) ({ cds, unknown } = stack.pop());
   }
   return null;
 }
 
+// The directory word of `cd`/`pushd` args: options first, `--` ends them.
+function cdTarget(args) {
+  for (let j = 0; j < args.length; j++) {
+    const t = args[j].text;
+    if (t === '--') return args[j + 1] ?? null;
+    if (/^-[LPe@]+$/.test(t)) continue;
+    return args[j];
+  }
+  return null;
+}
+
+// gh keeps the last --base/-B given, so the last one wins here too.
 function baseOf(words) {
+  let found = { base: null, baseUnknown: null };
   for (let j = 0; j < words.length; j++) {
     const t = words[j].text;
     let value = null;
-    if (t === '--base' || t === '-B') value = words[j + 1] ?? null;
+    if (t === '--') break;
+    if (t === '--base' || t === '-B') value = words[++j] ?? null;
     else if (t.startsWith('--base=')) value = { ...words[j], text: t.slice(7) };
     else if (/^-B./.test(t)) value = { ...words[j], text: t.slice(2).replace(/^=/, '') };
     else continue;
-    if (!value || !value.text) return { base: null, baseUnknown: '--base with no value' };
-    if (value.dynamic) return { base: null, baseUnknown: `--base ${value.text}` };
-    return { base: value.text, baseUnknown: null };
+    if (!value || !value.text) found = { base: null, baseUnknown: '--base with no value' };
+    else if (value.dynamic) found = { base: null, baseUnknown: `--base ${value.text}` };
+    else found = { base: value.text, baseUnknown: null };
   }
-  return { base: null, baseUnknown: null };
+  return found;
 }

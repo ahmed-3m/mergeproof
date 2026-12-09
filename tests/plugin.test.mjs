@@ -96,6 +96,18 @@ test('findPullRequest reads the cd targets and the --base of the PR command', ()
   assert.deepEqual(findPullRequest('(cd a); gh pr create').cds, [], 'a subshell cd does not carry');
   assert.deepEqual(findPullRequest('cd a | true; gh pr create').cds, [], 'nor one in a pipeline');
   assert.deepEqual(findPullRequest('cd a & gh pr create').cds, [], 'nor one in the background');
+  // Nothing a subshell does (cd, an unknown) reaches the parent shell.
+  assert.deepEqual(findPullRequest('(cd "$X"); gh pr create'), { cds: [], base: null, baseUnknown: null, unknown: null });
+  assert.deepEqual(findPullRequest('echo `cd a`; gh pr create').cds, []);
+  assert.deepEqual(findPullRequest('x=$(cd a && pwd); gh pr create').cds, []);
+  assert.deepEqual(findPullRequest('(cd a || cd b); gh pr create').unknown, null);
+  // `--` ends cd's options; `-` is the previous directory, unknown here.
+  assert.deepEqual(findPullRequest('cd -- src && gh pr create').cds, ['src']);
+  assert.deepEqual(findPullRequest('cd -P -- -x && gh pr create').cds, ['-x']);
+  assert.equal(findPullRequest('cd - && gh pr create').unknown, 'cd -');
+  // gh keeps the last --base, and so does the reader.
+  assert.equal(findPullRequest('gh pr create --base main -B release').base, 'release');
+  assert.deepEqual(findPullRequest('gh pr create --base main --base "$B"'), { cds: [], base: null, baseUnknown: '--base $B', unknown: null });
   // A `cd` that may or may not have run makes the directory unknown.
   for (const cmd of ['cd ../b || cd ../a && gh pr create', 'cd b || true; gh pr create', 'cd b && make || gh pr create', 'false || cd b && gh pr create']) {
     assert.equal(findPullRequest(cmd).unknown, 'a cd joined by ||', cmd);
