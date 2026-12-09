@@ -123,6 +123,12 @@ test('findPullRequest reads the cd targets and the --base of the PR command', ()
   for (const cmd of ['true && cd ../b; false && cd ../a; gh pr create', 'make && cd b\ngh pr create']) {
     assert.equal(findPullRequest(cmd).unknown, 'a cd after && that may not have run', cmd);
   }
+  // Also when a subshell or a newline after && sits in that list.
+  for (const cmd of ['false && cd a && (echo); gh pr create', '(false) && cd a; gh pr create', 'false && cd a && `true`; gh pr create', 'make &&\ncd b\ngh pr create']) {
+    assert.equal(findPullRequest(cmd).unknown, 'a cd after && that may not have run', JSON.stringify(cmd));
+  }
+  assert.equal(findPullRequest('(x) || cd a && gh pr create').unknown, 'a cd joined by ||');
+  assert.deepEqual(findPullRequest('(cd a) | cd b && gh pr create').cds, [], 'a cd in a pipeline after a subshell');
   // In the PR's own list, gh runs only if the cd did.
   assert.deepEqual(findPullRequest('make && cd b && gh pr create').cds, ['b']);
   assert.equal(findPullRequest('make && cd b && gh pr create').unknown, null);
@@ -289,6 +295,25 @@ test('preflight checks the repository and base the PR command targets', (t) => {
   const before = checks.length;
   assert.match(skipped('gh pr create --base release'), /gh resolves the base repository to parent-owner\/main/);
   assert.equal(checks.length, before);
+  // gh takes the first remote with a gh-resolved value in its own order
+  // (upstream, github, origin, others), whatever the value.
+  runProcess('git', ['remote', 'add', 'upstream', 'https://example.invalid/main.git'], { cwd: other.dir });
+  runProcess('git', ['config', 'remote.upstream.gh-resolved', 'base'], { cwd: other.dir });
+  runProcess('git', ['update-ref', 'refs/remotes/upstream/release', 'main'], { cwd: other.dir });
+  preflight(bash('gh pr create --base release', other.dir), deps);
+  assert.deepEqual(checks.at(-1).args.slice(-2), ['--base', 'upstream/release']);
+  runProcess('git', ['config', '--unset', 'remote.upstream.gh-resolved'], { cwd: other.dir });
+  runProcess('git', ['config', 'remote.origin.gh-resolved', 'base'], { cwd: other.dir });
+  runProcess('git', ['config', 'remote.upstream.gh-resolved', 'parent-owner/main'], { cwd: other.dir });
+  assert.match(skipped('gh pr create --base release'), /gh resolves the base repository to parent-owner\/main/);
+  // Two other names, both resolved: gh's order between them is not fixed.
+  runProcess('git', ['remote', 'remove', 'upstream'], { cwd: other.dir });
+  runProcess('git', ['remote', 'remove', 'origin'], { cwd: other.dir });
+  for (const name of ['a', 'b']) {
+    runProcess('git', ['remote', 'add', name, `https://example.invalid/${name}.git`], { cwd: other.dir });
+    runProcess('git', ['config', `remote.${name}.gh-resolved`, name === 'a' ? 'base' : 'o/b'], { cwd: other.dir });
+  }
+  assert.match(skipped('gh pr create --base release'), /several remotes have a gh-resolved value/);
 });
 
 test('main: bad stdin is ignored, decisions become hook JSON, warnings exit 1 on stderr', (t) => {

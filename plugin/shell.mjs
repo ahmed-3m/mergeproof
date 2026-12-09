@@ -33,9 +33,13 @@ export function splitCommands(line) {
   };
   const endCommand = (sep) => {
     endWord();
-    // Subshell edges are kept even with no words before them, so a reader can
-    // pair each opener with its closer (a backtick both opens and closes).
-    if (words.length > 0 || sep === '(' || sep === ')' || sep === '`') commands.push({ words, sep });
+    // Every operator is kept, even with no words before it: subshell edges so a
+    // reader can pair each opener with its closer (a backtick both opens and
+    // closes), and the `;`, `&&` or `|` after a `)` so the list around it reads
+    // right (`(x) && cd a; ...`). A newline right after `&&`, `||` or `|` only
+    // continues the line, so it ends nothing.
+    const continued = sep === '\n' && words.length === 0 && ['&&', '||', '|'].includes(commands.at(-1)?.sep);
+    if ((words.length > 0 || sep !== null) && !continued) commands.push({ words, sep });
     words = [];
   };
   const chars = () => (word ??= { text: '', dynamic: false });

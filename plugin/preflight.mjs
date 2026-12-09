@@ -20,6 +20,8 @@ const BIN = fileURLToPath(new URL('../bin/mergeproof.mjs', import.meta.url));
 // The same bound loop.mjs gives check --local; hooks.json allows 20 minutes.
 export const CHECK_TIMEOUT_MS = 19 * 60 * 1000;
 const MAX_REASONS = 3;
+// gh's remote order (context/remote.go, remoteNameSortScore): higher first.
+const REMOTE_SCORE = { upstream: 3, github: 2, origin: 1 };
 
 // Whether the line runs `gh pr create` (or its alias `gh pr new`) as a
 // command: also after `cd x &&`, `;` or in a subshell, never as an argument,
@@ -118,17 +120,25 @@ export function preflight(input, deps = defaultDeps) {
   if (pr.repo !== null) return skip(`gh pr create --repo ${pr.repo}: cannot tell which remote it targets`);
 
   // `gh pr create --base X` targets X on the repository gh resolves: the only
-  // remote, or the one `gh repo set-default` marked. A gh-resolved that names
-  // a repository (OWNER/REPO, say a fork's parent) points gh at a repository
-  // no local remote may track, so that case is skipped.
+  // remote, or the one `gh repo set-default` marked. Like gh (context.go,
+  // BaseRepo), the first remote with a gh-resolved value wins, in gh's order:
+  // upstream, github, origin, then the rest. A value that names a repository
+  // (OWNER/REPO, say a fork's parent) points gh at a repository no local remote
+  // may track, so that case is skipped.
   const args = [BIN, 'check', '--local', '--json'];
   if (pr.base !== null) {
     const remotes = deps.run('git', ['remote'], { cwd: root }).stdout.split('\n').map((r) => r.trim()).filter(Boolean);
-    const resolved = remotes.map((r) => deps.run('git', ['config', '--get', `remote.${r}.gh-resolved`], { cwd: root }).stdout.trim());
-    const other = resolved.find((v) => v !== '' && v !== 'base');
-    if (other) return skip(`gh resolves the base repository to ${other}, which may not be a local remote`);
-    const marked = remotes.find((_, j) => resolved[j] === 'base');
-    const remote = marked ?? (remotes.length === 1 ? remotes[0] : null);
+    const resolved = remotes
+      .map((name) => ({ name, score: REMOTE_SCORE[name.toLowerCase()] ?? 0, value: deps.run('git', ['config', '--get', `remote.${name}.gh-resolved`], { cwd: root }).stdout.trim() }))
+      .filter((r) => r.value !== '')
+      .sort((a, b) => b.score - a.score);
+    const first = resolved[0];
+    // gh does not order the other names among themselves: two of them is a guess.
+    if (first && resolved.some((r) => r !== first && r.score === first.score && (r.value !== 'base' || first.value !== 'base'))) {
+      return skip(`several remotes have a gh-resolved value; cannot tell which one gh uses for --base ${pr.base}`);
+    }
+    if (first && first.value !== 'base') return skip(`gh resolves the base repository to ${first.value}, which may not be a local remote`);
+    const remote = first?.name ?? (remotes.length === 1 ? remotes[0] : null);
     if (remotes.length > 1 && !remote) return skip(`cannot tell which remote --base ${pr.base} is on; run gh repo set-default`);
     const ref = remote ? `${remote}/${pr.base}` : pr.base;
     if (deps.run('git', ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`], { cwd: root }).code !== 0) {
