@@ -8,9 +8,9 @@
 // machine, so it decides nothing. The gate in the repo's CI decides. Anything
 // unexpected (not a git repo, no config, check could not run) lets the
 // command through.
-import { existsSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { runProcess } from '../src/adapters/process.mjs';
 import { CONFIG_FILE, loadConfig } from '../src/config.mjs';
@@ -40,6 +40,21 @@ function targetDir(cwd, cds) {
   return dir;
 }
 
+function norm(p) {
+  let real;
+  try {
+    real = realpathSync.native(p);
+  } catch {
+    real = resolve(p);
+  }
+  return process.platform === 'win32' ? real.toLowerCase() : real;
+}
+const samePath = (a, b) => norm(a) === norm(b);
+function isInside(dir, root) {
+  const rel = relative(norm(root), norm(dir));
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+}
+
 export const defaultDeps = {
   run: runProcess,
   exists: existsSync,
@@ -62,11 +77,22 @@ export function preflight(input, deps = defaultDeps) {
   // directory or base cannot be read for sure, let it through.
   const unknown = pr.unknown ?? pr.baseUnknown;
   if (unknown) return { decision: 'none', warning: `mergeproof preflight skipped: cannot tell what ${unknown} refers to` };
-  const cwd = targetDir(typeof input.cwd === 'string' && input.cwd ? input.cwd : process.cwd(), pr.cds);
+  const sessionCwd = typeof input.cwd === 'string' && input.cwd ? input.cwd : process.cwd();
 
-  const top = deps.run('git', ['rev-parse', '--show-toplevel'], { cwd });
+  const top = deps.run('git', ['rev-parse', '--show-toplevel'], { cwd: sessionCwd });
   if (top.code !== 0) return { decision: 'none' };
   const root = top.stdout.trim();
+
+  // The hook runs before the user approves the command, and check --local runs
+  // the repo's tests. So it only ever runs them in the session's own
+  // repository: a `cd` elsewhere (another clone, a nested repo) is left alone.
+  if (pr.cds.length > 0) {
+    const dir = targetDir(sessionCwd, pr.cds);
+    const inside = isInside(dir, root) && deps.run('git', ['rev-parse', '--show-toplevel'], { cwd: dir });
+    if (!inside || inside.code !== 0 || !samePath(inside.stdout.trim(), root)) {
+      return { decision: 'none', warning: 'mergeproof preflight skipped: gh pr create runs outside this session\'s repository' };
+    }
+  }
   if (!deps.exists(join(root, CONFIG_FILE))) return { decision: 'none' };
 
   let config;

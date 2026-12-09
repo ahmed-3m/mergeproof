@@ -94,6 +94,8 @@ test('findPullRequest reads the cd targets and the --base of the PR command', ()
   assert.equal(findPullRequest('gh pr create -B dev').base, 'dev');
   assert.equal(findPullRequest('gh pr create --base=dev').base, 'dev');
   assert.deepEqual(findPullRequest('(cd a); gh pr create').cds, [], 'a subshell cd does not carry');
+  assert.deepEqual(findPullRequest('cd a | true; gh pr create').cds, [], 'nor one in a pipeline');
+  assert.deepEqual(findPullRequest('cd a & gh pr create').cds, [], 'nor one in the background');
   assert.equal(findPullRequest('cd "$DIR" && gh pr create').unknown, 'cd $DIR');
   assert.equal(findPullRequest('gh pr create --base "$B"').baseUnknown, '--base $B');
 });
@@ -180,13 +182,17 @@ test('preflight checks the repository and base the PR command targets', (t) => {
   };
   const dir = other.dir.replace(/\\/g, '/');
 
-  // From a non-agent checkout, `cd` into the agent repo: that repo is checked.
-  assert.equal(preflight(bash(`cd '${dir}' && gh pr create --fill`, home.dir), deps).decision, 'deny');
+  // The hook runs before the user approves the command, so it never runs
+  // tests in a repository the line `cd`s into: not from a non-agent checkout
+  // into an agent repo, nor the reverse. Both fail open.
+  const outside = { decision: 'none', warning: 'mergeproof preflight skipped: gh pr create runs outside this session\'s repository' };
+  assert.deepEqual(preflight(bash(`cd '${dir}' && gh pr create --fill`, home.dir), deps), outside);
+  assert.deepEqual(preflight(bash(`cd '${home.dir.replace(/\\/g, '/')}' && gh pr create`, other.dir), deps), outside);
+  assert.equal(checks.length, 0);
+  // A `cd` that stays inside the session's repository is followed.
+  assert.equal(preflight(bash('cd src && gh pr create --fill', other.dir), deps).decision, 'deny');
   assert.equal(resolve(checks[0].cwd), resolve(otherRoot));
   assert.ok(!checks[0].args.includes('--base'), 'no --base: check uses the default base');
-  // And the reverse: an agent repo's verdict never applies to a PR opened elsewhere.
-  assert.deepEqual(preflight(bash(`cd '${home.dir.replace(/\\/g, '/')}' && gh pr create`, other.dir), deps), { decision: 'none' });
-  assert.equal(checks.length, 1);
 
   // An explicit base is the base check --local compares against.
   preflight(bash('gh pr create --base release', other.dir), deps);

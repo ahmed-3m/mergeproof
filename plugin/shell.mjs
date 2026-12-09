@@ -141,7 +141,10 @@ export function findPullRequest(line) {
   const stack = [];
   let cds = [];
   let unknown = null;
+  let prevSep = null;
   for (const { words, sep } of splitCommands(line)) {
+    const before = prevSep;
+    prevSep = sep;
     if (words.length === 0) {
       if (sep === '(') stack.push([...cds]);
       if (sep === ')') cds = stack.pop() ?? cds;
@@ -150,7 +153,10 @@ export function findPullRequest(line) {
     let k = 0;
     while (k < words.length && (PREFIXES.has(words[k].text) || ASSIGNMENT.test(words[k].text))) k++;
     const [cmd, ...args] = words.slice(k);
+    // A `cd` in a pipeline or in the background runs in a subshell: it moves nothing.
+    const ownShell = before !== '|' && sep !== '|' && sep !== '&';
     if (cmd && (cmd.text === 'cd' || cmd.text === 'pushd')) {
+      if (!ownShell) continue;
       const target = args.find((w) => !/^-[LPe@]*$/.test(w.text) || w.text === '-');
       if (!target) cds.push('~');
       else if (target.dynamic || target.text === '-' || /^~[^/]/.test(target.text)) unknown ??= `cd ${target.text}`;
