@@ -113,11 +113,17 @@ export function splitCommands(line) {
       chars().dynamic = true;
       chars().text += c;
       i++;
+    } else if (c === '&' && s[i + 1] === '>') {
+      // `&>file`, `&>>file`: both output streams to a file, not the background.
+      endWord();
+      i += s[i + 2] === '>' ? 3 : 2;
+      dropNext = true;
     } else if (OPERATORS.has(c)) {
       let sep = c;
       if ((c === '&' || c === '|') && s[i + 1] === c) sep = c + c;
       endCommand(sep);
-      i += sep.length;
+      // `|&` is a pipe that carries stderr too: one `|`, no background `&`.
+      i += c === '|' && sep === '|' && s[i + 1] === '&' ? 2 : sep.length;
       if (c === '\n') {
         // Heredoc bodies are data, never commands.
         for (const { delim, strip } of heredocs.splice(0)) {

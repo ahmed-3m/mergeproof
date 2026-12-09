@@ -134,6 +134,10 @@ test('findPullRequest reads the cd targets and the --base of the PR command', ()
   assert.equal(findPullRequest('make && cd b && gh pr create').unknown, null);
   // A list sent to the background runs in a subshell: its cd moves nothing.
   assert.deepEqual(findPullRequest('cd a && make & gh pr create'), { cds: [], base: null, head: null, repo: null, unknown: null, movesHead: null });
+  // `|&` (a pipe with stderr) and `&>`, `&>>` (a redirection) send nothing to the background.
+  for (const cmd of ['cd a && make |& tee log && gh pr create', 'cd a && make &> log && gh pr create', 'cd a && make &>>log; gh pr create']) {
+    assert.deepEqual(findPullRequest(cmd), { cds: ['a'], base: null, head: null, repo: null, unknown: null, movesHead: null }, cmd);
+  }
   assert.equal(findPullRequest('cd "$DIR" && gh pr create').unknown, 'cd $DIR');
   assert.equal(findPullRequest('gh pr create --base "$B"').unknown, '--base $B');
   // Option values are consumed whole, as gh reads them; short switches cluster.
