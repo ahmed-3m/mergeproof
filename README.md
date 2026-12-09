@@ -154,6 +154,31 @@ Use the action `ahmed-3m/mergeproof@v1` ([action.yml](action.yml)). Inputs: `com
 
 Variables, secrets and harness caveats: [templates/README.md](templates/README.md). Job permissions: [SECURITY.md](SECURITY.md#workflow-permissions).
 
+## Claude Code plugin
+
+This repo is also a Claude Code plugin for the agent side. Install it once per machine:
+
+```text
+/plugin install mergeproof --marketplace ahmed-3m/mergeproof
+```
+
+(On older Claude Code: `/plugin marketplace add ahmed-3m/mergeproof`, then `/plugin install mergeproof@mergeproof`.)
+
+| Part | What it does |
+|---|---|
+| Skills `bugfix`, `feature`, `refactor`, `docs` | The per-kind playbooks from [skills/](skills/README.md), in every project |
+| `/mergeproof:check` | Runs `check --local` on the current branch and explains the verdict |
+| `/mergeproof:init` | Installs the gate into the current repo: dry run first, then local files only. Labels, variables and secrets stay with you (`init --yes` in your own terminal). |
+| Hook before `gh pr create` | On an agent branch of a repo with a `.mergeproof.json`, runs `check --local` first. `RETRY` blocks the command with the gate's reason; a `HUMAN` the proof did not clear asks you; anything else goes through. |
+
+The plugin decides nothing. It runs on the agent's machine, so it only helps the agent pass the gate. Each repo still needs `init`: the gate runs in that repo's GitHub Actions and reads its config from the base branch.
+
+Things to know:
+
+- **The playbooks are written for the CI run.** They expect the issue in a file the workflow provides. In a local session, give the issue in the prompt, and preflight with `/mergeproof:check`.
+- **The plugin installs from this repo's default branch.** Its `check`, hook and `init` can be newer than the `@v1` action your CI pins, so a local result can differ from the gate's.
+- **The hook's cost.** It starts `node` on every Bash call and returns at once unless the call opens a pull request. When it does run the check, `gh pr create` waits for the proof, up to 19 minutes.
+
 ## This repo gates itself
 
 - Runs in `enforce` mode on its own agent PRs.

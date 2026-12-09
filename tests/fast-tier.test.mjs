@@ -20,6 +20,7 @@ test('SLOW_SUITES is a frozen list of suite filenames', () => {
     'demo.test.mjs',
     'dispatch.test.mjs',
     'init.test.mjs',
+    'plugin.test.mjs',
     'workflows.test.mjs',
   ]);
   assert.ok(Object.isFrozen(SLOW_SUITES), 'the tier boundary must not be editable at runtime');

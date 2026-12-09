@@ -24,6 +24,7 @@ export const SLOW_SUITES = Object.freeze([
   'demo.test.mjs',
   'dispatch.test.mjs',
   'init.test.mjs',
+  'plugin.test.mjs',
   'workflows.test.mjs',
 ]);
 
