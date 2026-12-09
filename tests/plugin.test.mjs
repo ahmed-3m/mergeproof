@@ -99,6 +99,10 @@ test('findPullRequest reads the cd targets and the --base of the PR command', ()
   // Nothing a subshell does (cd, an unknown) reaches the parent shell.
   assert.deepEqual(findPullRequest('(cd "$X"); gh pr create'), { cds: [], base: null, head: null, repo: null, unknown: null, movesHead: null });
   assert.deepEqual(findPullRequest('echo `cd a`; gh pr create').cds, []);
+  // Also when the backtick starts the command, with no word before it.
+  assert.deepEqual(findPullRequest('`cd a`; gh pr create').cds, []);
+  assert.deepEqual(findPullRequest('`cd "$X"` && cd b && gh pr create'), { cds: ['b'], base: null, head: null, repo: null, unknown: null, movesHead: null });
+  assert.deepEqual(findPullRequest('x=1 `pushd a`; gh pr create').cds, []);
   assert.deepEqual(findPullRequest('x=$(cd a && pwd); gh pr create').cds, []);
   assert.deepEqual(findPullRequest('(cd a || cd b); gh pr create').unknown, null);
   // `--` ends cd's options; `-` is the previous directory, unknown here.

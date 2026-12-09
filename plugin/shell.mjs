@@ -33,7 +33,9 @@ export function splitCommands(line) {
   };
   const endCommand = (sep) => {
     endWord();
-    if (words.length > 0 || sep === '(' || sep === ')') commands.push({ words, sep });
+    // Subshell edges are kept even with no words before them, so a reader can
+    // pair each opener with its closer (a backtick both opens and closes).
+    if (words.length > 0 || sep === '(' || sep === ')' || sep === '`') commands.push({ words, sep });
     words = [];
   };
   const chars = () => (word ??= { text: '', dynamic: false });
