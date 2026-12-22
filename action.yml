@@ -77,6 +77,16 @@ runs:
         set -f
         read -r -d '' -a argv <<< "$MERGEPROOF_ARGS" || true
         set +f
+        # A first argument of --help or -h makes the CLI print its usage and
+        # exit 0 without running the command, and 0 is MERGE. The action never
+        # prints help: it is a usage error, so no skipped gate reads as passed
+        # and no apply starts.
+        if [ "${#argv[@]}" -gt 0 ] && { [ "${argv[0]}" = '--help' ] || [ "${argv[0]}" = '-h' ]; }; then
+          echo "::error::args must not start with ${argv[0]}: the action never prints help (exit 0 would read as MERGE)"
+          echo "exit-code=2" >> "$GITHUB_OUTPUT"
+          echo "landing=no" >> "$GITHUB_OUTPUT"
+          exit 2
+        fi
         # summary: 'true' appends stdout to the run summary (MP-110). The
         # summary file may be unavailable outside Actions; then output stays
         # in the job log — display must never decide an outcome.

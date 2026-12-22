@@ -341,7 +341,13 @@ export async function runCheck(argv, deps = defaultDeps) {
       { gh: deps.gh, now: deps.now },
     ));
   }
-  if (flags['verdict-out'] !== null && landing) {
+  // An off gate still hands over its HUMAN when the caller did not ask for
+  // outsider proof: workflows from 1.0.0 know nothing of `.landing`, start
+  // apply anyway, and must find a file to refuse cleanly (as 1.0.0 did)
+  // instead of failing on a missing artifact. landing stays no, so current
+  // workflows skip the upload and apply.
+  const handoff = landing || (config.mode === 'off' && !flags['prove-outsider']);
+  if (flags['verdict-out'] !== null && handoff) {
     writeHandoff({
       headSha: input.headSha,
       kind: result.kind ?? null,
