@@ -4,10 +4,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { resolve } from 'node:path';
-import { testSetupFiles } from '../src/testsetup.mjs';
+import { namedConfigs, testSetupFiles } from '../src/testsetup.mjs';
 import { defaultConfig, parseConfig } from '../src/config.mjs';
 import { detectTampering } from '../src/tamper.mjs';
 import { evaluate, defaultDeps } from '../src/commands/check.mjs';
+import { inspect } from '../src/inspect.mjs';
 import { addedLines } from '../src/adapters/git.mjs';
 import { readLedger } from '../src/ledger.mjs';
 import { createRepo, testFile, BASE_FILES, FIXED_MATH } from './fixtures/repo.mjs';
@@ -92,6 +93,80 @@ test('files a runner config loads are test setup, source it only mentions is not
   // Paths that would shadow an extensionless import are protected too; only the files that exist are compared here.
   const existing = Object.keys(setup('npx vitest run', files)).filter((p) => p in files).sort();
   assert.deepEqual(existing, ['lib/env.js', 'lib/jest-env.js', 'lib/mocha.js', 'web/shared.ts', 'web/src/arm.ts', 'web/src/global.ts']);
+});
+
+test('arguments handed to a script are read as part of its command', () => {
+  const files = { 'package.json': pkg({ test: 'node --test', unit: 'vitest run', lint: 'eslint .', loop: 'npm run loop -- --import ./a.mjs && npm run loop -- --import ./b.mjs && node --test' }), 'setup.mjs': null, 'src/a.ts': null, 'cfg/u.ts': null, 'a.mjs': null, 'b.mjs': null };
+  const keys = (command) => Object.keys(setup(command, files)).sort();
+  assert.deepEqual(keys('npm test -- --import ./setup.mjs'), ['setup.mjs']);
+  assert.deepEqual(keys('npm run test -- --import=./setup.mjs'), ['setup.mjs']);
+  assert.deepEqual(keys('yarn test --import ./setup.mjs'), ['setup.mjs']);
+  assert.deepEqual(keys('pnpm test -- --import "./setup.mjs"'), ['setup.mjs']);
+  assert.deepEqual(keys('npx run-s "test -- --import ./setup.mjs"'), ['setup.mjs']);
+  assert.deepEqual(keys('npm run lint -- src/a.ts'), [], 'a file the linter reads is still no setup');
+  assert.deepEqual(keys('npm run loop'), ['a.mjs', 'b.mjs'], 'a script that calls itself with more arguments ends');
+});
+
+test('a command inside a quoted argument is followed', () => {
+  const files = { 'package.json': pkg({ test: "sh -c 'node scripts/run.mjs'", ci: 'node ci.mjs', deep: 'bash -lc "sh -c \\"node scripts/run.mjs\\""' }), 'scripts/run.mjs': null, 'ci.mjs': null, 'web/x.mjs': null, 'root.mjs': null, 'run.sh': null };
+  const keys = (command) => Object.keys(setup(command, files)).sort();
+  assert.deepEqual(keys('npm test'), ['scripts/run.mjs']);
+  assert.deepEqual(keys('npm run deep'), ['scripts/run.mjs']);
+  assert.deepEqual(keys('env CI=1 bash -c "npm run ci"'), ['ci.mjs']);
+  assert.deepEqual(keys("sh -c 'cd web && node x.mjs' && node root.mjs"), ['root.mjs', 'web/x.mjs']);
+  assert.deepEqual(keys('cmd /c npm run ci'), ['ci.mjs']);
+  assert.deepEqual(keys('sh ./run.sh'), ['run.sh']);
+  assert.deepEqual(keys(`node -e "import('./root.mjs')"`), ['root.mjs']);
+});
+
+test('a runner config the command names is read, whatever it is called', () => {
+  const files = { 'cfg/unit.ts': "import './shared.ts';\nexport default { test: { setupFiles: ['./arm.ts'] } };", 'cfg/arm.ts': null, 'cfg/shared.ts': null, 'arm.ts': null, 'scripts/run.mjs': "import '../src/a.mjs';", 'src/a.mjs': null, 'tests/a.test.mjs': "import '../src/a.mjs';" };
+  const named = (testCommand) => namedConfigs({ paths: Object.keys(files), texts: {}, testCommand, testFileCommand: 'node --test' });
+  for (const command of ['vitest run --config ./cfg/unit.ts', 'npx vitest --config=cfg/unit.ts', 'jest -c cfg/unit.ts', 'karma start cfg/unit.ts', "sh -c 'vitest --config cfg/unit.ts'"]) assert.deepEqual(named(command), ['cfg/unit.ts'], command);
+  for (const command of ['node scripts/run.mjs', "sh -c scripts/run.mjs", 'mocha -c tests/a.test.mjs', 'vitest run tests/a.test.mjs']) assert.deepEqual(named(command), [], `${command}: only a config is read, a setup file is not followed`);
+  // Relative to the config, or to where the runner starts: both are protected.
+  const found = testSetupFiles({ paths: Object.keys(files), texts: { 'cfg/unit.ts': files['cfg/unit.ts'] }, testCommand: 'vitest run --config ./cfg/unit.ts', testFileCommand: 'node --test' });
+  assert.deepEqual(Object.keys(found).sort(), ['arm.ts', 'cfg/arm.ts', 'cfg/shared.ts', 'cfg/unit.ts']);
+});
+
+test('a config value ends where the next property starts', () => {
+  const files = { 'src/math.mjs': null, 'arm.mjs': null, 'env.mjs': null };
+  const keys = (config) => Object.keys(setup('vitest run', { ...files, 'vitest.config.mjs': config })).filter((p) => p in files).sort();
+  assert.deepEqual(keys("export default { test: { environment: 'node', coverage: { include: ['src/math.mjs'] } } };"), []);
+  assert.deepEqual(keys("export default { test: { environment: 'node' }, include: ['src/math.mjs'] };"), []);
+  assert.deepEqual(keys("export default { test: { environment: './env.mjs', setupFiles: ['./arm.mjs'], include: ['src/math.mjs'] } };"), ['arm.mjs', 'env.mjs']);
+  assert.deepEqual(keys("export default { test: { globalSetup: resolve(root({ a: 1, b: 2 }), './arm.mjs'), include: ['src/math.mjs'] } };"), ['arm.mjs']);
+  assert.deepEqual(keys("export default { test: { environment: ci ? { a: 1 } : './env.mjs' } };"), ['env.mjs']);
+});
+
+test('the file behind a linked setup file or config is protected with the link', () => {
+  const repo = createRepo({ ...BASE_FILES, 'lib/hook.mjs': '// hook\n', 'shared/env/arm.mjs': '// arm\n', 'cfg/v.mjs': "export default { test: { setupFiles: ['./deep.mjs'] } };\n", 'cfg/deep.mjs': '// deep\n', 'lib/other.mjs': '// other\n' });
+  try {
+    // Symlink blobs, so the fixture works where core.symlinks is off (Windows).
+    for (const [path, target] of [['hook.mjs', 'lib/hook.mjs'], ['env', 'shared/env'], ['vitest.config.mjs', 'cfg/v.mjs'], ['loop.mjs', 'loop.mjs'], ['out.mjs', '../out.mjs']]) {
+      repo.write({ 'link.tmp': target });
+      const oid = repo.git(['hash-object', '-w', 'link.tmp']);
+      repo.write({ 'link.tmp': null });
+      repo.git(['update-index', '--add', '--cacheinfo', `120000,${oid},${path}`]);
+    }
+    repo.git(['commit', '--quiet', '-m', 'chore: links']);
+    const baseSha = repo.git(['rev-parse', 'HEAD']);
+    const config = parseConfig(JSON.stringify({ testCommand: 'node --import ./hook.mjs --import env/arm.mjs --import ./loop.mjs --import ./out.mjs --test', testFileCommand: 'node --test' }));
+    const edit = (path) => {
+      repo.git(['checkout', '--quiet', '-B', 'agent/x', baseSha]);
+      repo.write({ [path]: '// edited\n' });
+      repo.git(['add', '--', path]);
+      repo.git(['commit', '--quiet', '-m', 'refactor: x']);
+      return inspect({ root: repo.dir, baseSha, headSha: repo.git(['rev-parse', 'HEAD']), config, claims: {} }).tamperNotes.map((n) => n.text);
+    };
+    assert.deepEqual(edit('lib/hook.mjs'), ['edits test setup lib/hook.mjs, which the test command loads']);
+    assert.deepEqual(edit('shared/env/arm.mjs'), ['edits test setup shared/env/arm.mjs, which the test command loads']);
+    assert.deepEqual(edit('cfg/v.mjs'), ['edits test setup cfg/v.mjs, which vitest.config.mjs loads']);
+    assert.deepEqual(edit('cfg/deep.mjs'), ['edits test setup cfg/deep.mjs, which cfg/v.mjs loads']);
+    assert.deepEqual(edit('lib/other.mjs'), []);
+  } finally {
+    repo.cleanup();
+  }
 });
 
 test('testConfigEdited covers runner configs in any state, and leaves test paths to their own rules', () => {

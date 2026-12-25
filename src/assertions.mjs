@@ -10,20 +10,38 @@ const JS = /\.(?:[cm]?[jt]s|[jt]sx)$/i;
 const PY = /\.py$/i;
 const GO = /\.go$/i;
 
+// Where a "/" starts a regex and not a division: after these characters or
+// words. After "++", "--" or ")" it is read as a division, after "<" as JSX.
+const REGEX_AFTER = /(?:^|[(,=:[!&|?{};\n*%~^]|=>|(?<!\+)\+|(?<!-)-|(?<![\w$.])(?:return|else|do|typeof|case|in|of|void|delete|throw|new|await|yield|instanceof|default|extends))\s?$/;
+// Packages whose exports are assertions: import { ok } from 'node:assert'.
+const ASSERT_MODULE = /^[^./].*assert|^assert|^chai$/i;
+
 // Blank out comments and the contents of strings, so a test title ("should
 // add") or a commented-out assertion never counts. Template literals keep
-// nothing either: an assertion lives in code, not in text.
+// nothing either: an assertion lives in code, not in text. One with a ${...}
+// becomes a name, because its value is not a constant.
 function stripJs(text) {
   let out = '';
-  let tail = ''; // the end of `out`: slicing `out` itself at every `/` is quadratic
+  // The end of `out`, each run of whitespace cut to one character: slicing
+  // `out` itself at every `/` is quadratic.
+  let tail = '';
+  const assertImports = []; // where in `out` the name of an assertion package stood
   const emit = (piece) => {
     out += piece;
-    tail = (tail.length > 60 ? tail.slice(-20) : tail) + piece;
+    if (tail.length > 60) tail = tail.slice(-20);
+    if (/\S/.test(piece) || !/\s$/.test(tail)) tail += piece;
+    else if (piece === '\n') tail = tail.slice(0, -1) + piece;
   };
   let i = 0;
+  // Moves past the closing quote; true when a template held a ${...}.
   const skipTo = (end) => {
-    while (i < text.length && text[i] !== end && (end === '`' || text[i] !== '\n')) i += text[i] === '\\' ? 2 : 1;
+    let filled = false;
+    while (i < text.length && text[i] !== end && (end === '`' || text[i] !== '\n')) {
+      if (end === '`' && text[i] === '$' && text[i + 1] === '{') filled = true;
+      i += text[i] === '\\' ? 2 : 1;
+    }
     if (text[i] === end) i++;
+    return filled;
   };
   while (i < text.length) {
     const c = text[i];
@@ -36,9 +54,11 @@ function stripJs(text) {
       emit(' ');
     } else if (c === '"' || c === "'" || c === '`') {
       i++;
-      skipTo(c);
-      emit('""');
-    } else if (c === '/' && /(?:^|[(,=:[!&|?{};\n]|=>|\breturn)\s*$/.test(tail.slice(-20))) {
+      const start = i;
+      const filled = skipTo(c);
+      if (i - start < 100 && ASSERT_MODULE.test(text.slice(start, i - 1))) assertImports.push(out.length);
+      emit(filled ? ' _ ' : '""');
+    } else if (c === '/' && REGEX_AFTER.test(tail.slice(-20))) {
       // A regex literal: its quotes are not string quotes.
       i++;
       let inClass = false;
@@ -54,7 +74,31 @@ function stripJs(text) {
       i++;
     }
   }
-  return out;
+  return nameAsserts(out, assertImports);
+}
+
+// Calls through a name imported from an assertion package, `ok(x)` or
+// `a.ok(x)`, become `assert(x)`, so the rules below see them for what they are.
+function nameAsserts(code, assertImports) {
+  const names = new Set();
+  for (const at of assertImports) {
+    const before = code.slice(Math.max(0, at - 1000), at).trimEnd();
+    let declared = '';
+    if (/\bfrom$/.test(before)) { // `import { ok }` and the package's name
+      const last = /^.*\bimport\b(.*)\w{4}$/s.exec(before); // what the last import names
+      if (last) declared = last[1];
+    } else if (before.endsWith('(')) { // const { ok } = require("...")
+      const start = Math.max(...['const ', 'let ', 'var '].map((k) => before.lastIndexOf(k)));
+      const [left, right = ''] = start < 0 ? [''] : before.slice(start).split('=');
+      if (/^\s*(?:require|await\s+import)\s*\($/.test(right)) declared = left.replace(/^\w+/, '');
+    }
+    // `{ ok, match as m }` or `{ match: m }`: the last word is the local name.
+    for (const part of declared.split(/[,{}]/)) {
+      const name = part.split(/[^\w$]+/).filter(Boolean).at(-1);
+      if (name) names.add(name);
+    }
+  }
+  return names.size === 0 ? code : code.replace(/(?<![\w$.])[\w$]+(?=\s*[.(])/g, (w) => (names.has(w) ? 'assert' : w));
 }
 
 // An unclosed string or comment runs to its end, so no text is scanned twice.

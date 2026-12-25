@@ -39,6 +39,32 @@ test('anything that may be an assertion counts, so an honest test is never flagg
   ]) assert.equal(nothing('tests/price.test.mjs', IMPORTS + body), false, body);
 });
 
+test('names imported from an assertion package count, their unused import does not', () => {
+  const use = (imports, body) => nothing('tests/price.test.mjs', `import { test } from 'node:test';\n${imports}\ntest('price', () => { ${body} });`);
+  const named = "import { ok, match as m, ifError } from 'node:assert/strict';";
+  for (const body of ['ok(price());', 'm(price(), /3/);', 'ifError(price());']) assert.equal(use(named, body), false, body);
+  for (const body of ['price();', 'ok(true);', "m('a', 'a');", 'price.ok(1); x.m(price());']) assert.equal(use(named, body), true, body);
+  assert.equal(use("const { ok, match: m } = require('assert');", 'm(price(), /3/);'), false);
+  assert.equal(use("const a = require('node:assert');", 'a.ok(price());'), false);
+  assert.equal(use("import * as a from 'uvu/assert';", 'a.is(price(), 3);'), false);
+  assert.equal(use("import a, {\n  ok,\n} from 'assert';", 'ok(price());'), false);
+  assert.equal(use("import { ok } from '../src/ok.mjs';", 'ok(price());'), true);
+});
+
+test('a template with a value in it is not a constant, a regex is not code', () => {
+  for (const [body, empty] of [
+    ["assert.equal(`${price()}`, '3');", false],
+    ["assert.equal(`a ${price(`x`)}`, '3');", false],
+    ["assert.equal(`3`, '3');", true],
+    ["assert.equal(`\\${x}`, '3');", true],
+    ["if (price()) {} else /assert/.test('a');", true],
+    ["if (price()) {} else            /assert/.test('a');", true],
+    ["typeof /expect/; void /should/; 1 + /check/;", true],
+    ["let i = 4; i++ / 2; assert.equal(price() / 1, 3);", false],
+    ["const { of } = price(); price.in / 2; assert.equal(price() / 1, 3);", false],
+  ]) assert.equal(nothing('tests/price.test.mjs', `${IMPORTS}test('price', () => { ${body} });`), empty, body);
+});
+
 test('Python and Go are read the same way; other languages are never flagged', () => {
   assert.equal(nothing('tests/test_a.py', 'from app import check_price\n\ndef test_should_check_price():\n    """assert it"""\n    # assert True\n    pass'), true);
   assert.equal(nothing('tests/test_a.py', 'def test_a():\n    assert True\n    assert 1 == 1, "ok"\n    self.assertTrue(True)'), true);
@@ -55,7 +81,7 @@ test('Python and Go are read the same way; other languages are never flagged', (
 
 test('hostile text does not make the scan slow', () => {
   const n = 40_000;
-  const texts = ['import {', 'const {', 'import x ', 'import (', '\\"', "\\'", '/*', '"""', '`', 'a / ', 'a=/', '\n', '1 + ', 'assert(1,', 'expect(1).a', '1is', '1and', 'or1', ' or 1']
+  const texts = ['import {', 'const {', 'import x ', 'import (', '\\"', "\\'", '/*', '"""', '`', 'a / ', 'a=/', '\n', '1 + ', 'assert(1,', 'expect(1).a', '1is', 'else /', 'ok ', "import { a } from 'assert';", "const { a } = require('assert');", '`${', '1and', 'or1', ' or 1']
     .flatMap((s) => [s.repeat(n), `assert(1${s.repeat(n)}`, `assert 1${s.repeat(n)} x`, `"${s.repeat(n)}`]);
   for (const file of ['a.test.js', 'test_a.py', 'a_test.go']) {
     for (const text of texts) {

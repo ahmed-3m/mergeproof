@@ -3,7 +3,7 @@ import { bucketPaths, classifyKind } from './classify.mjs';
 import { MEASURABLE } from './coverage.mjs';
 import { detectTampering, instructionImports, missingTest, SAFE_PATH } from './tamper.mjs';
 import { matchesAny } from './glob.mjs';
-import { testSetupFiles } from './testsetup.mjs';
+import { namedConfigs, testSetupFiles, traceLinks } from './testsetup.mjs';
 import * as git from './adapters/git.mjs';
 
 export const defaultDeps = { git };
@@ -16,6 +16,35 @@ const IMPORT_LINE = '(^|[[:space:]])@[^[:space:]]';
 const inRepo = (p) => Boolean(p) && p !== '.' && p !== '..' && !p.startsWith('../') && !p.startsWith('/');
 
 /**
+ * The base tree's symlinks: `(p) => { link, to }` for the first component of
+ * `p` that is one (the whole path included), with `to` = `p` with the link
+ * swapped for its target, or null when that is outside the repo. Null when no
+ * component is a link.
+ */
+function linkFollower(root, baseSha, deps, tree) {
+  const links = new Map(tree.filter((f) => f.symlink).map((f) => [f.path.toLowerCase(), f.path]));
+  const targets = new Map();
+  const target = (link) => {
+    if (!targets.has(link)) {
+      const t = deps.git.showFile(root, baseSha, link)?.trim() ?? '';
+      const p = t && !t.startsWith('/') ? posix.normalize(posix.join(posix.dirname(link), t)).replace(/\/$/, '') : null;
+      targets.set(link, inRepo(p) ? p : null);
+    }
+    return targets.get(link);
+  };
+  return (p) => {
+    const parts = links.size === 0 ? [] : p.split('/');
+    for (let n = 1; n <= parts.length; n++) {
+      const link = links.get(parts.slice(0, n).join('/').toLowerCase());
+      if (link === undefined) continue;
+      const t = target(link);
+      return { link, to: t === null ? null : [t, ...parts.slice(n)].join('/') };
+    }
+    return null;
+  };
+}
+
+/**
  * { [lowercasePath]: importer } for every file the base branch's agent
  * instructions pull in, followed hop by hop through `@path` imports. Symlinks
  * are resolved in every component (CLAUDE.md -> docs/rules.md, or an import
@@ -26,35 +55,19 @@ const inRepo = (p) => Boolean(p) && p !== '.' && p !== '..' && !p.startsWith('..
  * already tamper. Each hop greps the exact files it reached, whatever their
  * extension.
  */
-function importedInstructions(root, baseSha, config, deps, tree) {
+function importedInstructions(root, baseSha, config, deps, tree, followLink) {
   const globs = config.paths.agentInstructions.map((g) => g.toLowerCase());
   const isInstruction = (p) => matchesAny(p.toLowerCase(), globs);
   const real = new Map(tree.map((f) => [f.path.toLowerCase(), f]));
-  const targets = new Map();
-  const linkTarget = (link) => {
-    if (!targets.has(link.path)) {
-      const t = deps.git.showFile(root, baseSha, link.path)?.trim() ?? '';
-      const p = t && !t.startsWith('/') ? posix.normalize(posix.join(posix.dirname(link.path), t)).replace(/\/$/, '') : null;
-      targets.set(link.path, inRepo(p) ? p : null);
-    }
-    return targets.get(link.path);
-  };
   const imports = {};
-  // `p` with its first symlinked component (the whole path included) swapped
-  // for the link's target; `p` itself when no component is a link, null when
-  // the link points outside the repo. The link is recorded too, so retargeting
-  // or deleting it is tamper like editing the file it points at.
+  // `p` with its first link replaced, `p` itself without one, null when the
+  // link leaves the repo. The link is recorded too, so retargeting or deleting
+  // it is tamper like editing the file it points at.
   const unlink = (p, via) => {
-    const parts = p.split('/');
-    for (let n = 1; n <= parts.length; n++) {
-      const entry = real.get(parts.slice(0, n).join('/').toLowerCase());
-      if (entry?.symlink) {
-        if (!isInstruction(entry.path)) imports[entry.path.toLowerCase()] = via;
-        const t = linkTarget(entry);
-        return t ? [t, ...parts.slice(n)].join('/') : null;
-      }
-    }
-    return p;
+    const next = followLink(p);
+    if (!next) return p;
+    if (!isInstruction(next.link)) imports[next.link.toLowerCase()] = via;
+    return next.to;
   };
   const seen = new Set();
   // Record `p` (instruction files are protected by their glob already), then
@@ -94,13 +107,27 @@ function importedInstructions(root, baseSha, config, deps, tree) {
  * instruction imports: a PR that points a config somewhere else edits that
  * config, which is already tamper.
  */
-function testSetup(root, baseSha, config, deps, tree) {
+function testSetup(root, baseSha, config, deps, tree, followLink) {
   const globs = config.paths.testConfig.map((g) => g.toLowerCase());
   const paths = tree.map((f) => f.path);
-  const read = paths.filter((p) => !/(^|\/)node_modules\//.test(p) && (posix.basename(p) === 'package.json' || matchesAny(p.toLowerCase(), globs)));
+  const files = new Map(tree.filter((f) => !f.symlink).map((f) => [f.path.toLowerCase(), f.path]));
   const texts = {};
-  for (const { path, line } of deps.git.grep(root, baseSha, '.', read)) texts[path] = `${texts[path] ?? ''}${line}\n`;
-  return testSetupFiles({ paths, texts, testCommand: config.testCommand, testFileCommand: config.testFileCommand });
+  // A config behind a link is read as both: a runner may resolve what it loads
+  // against either place.
+  const read = (wanted) => {
+    const names = new Map();
+    for (const p of wanted) {
+      const real = files.get(traceLinks(p, followLink).real?.toLowerCase());
+      if (real !== undefined) names.set(real, new Set([...(names.get(real) ?? [real]), p]));
+    }
+    const fresh = [...names.keys()].filter((p) => !Object.hasOwn(texts, p));
+    for (const { path, line } of deps.git.grep(root, baseSha, '.', fresh)) texts[path] = `${texts[path] ?? ''}${line}\n`;
+    for (const [real, all] of names) for (const p of all) if (Object.hasOwn(texts, real)) texts[p] = texts[real];
+  };
+  read(paths.filter((p) => !/(^|\/)node_modules\//.test(p) && (posix.basename(p) === 'package.json' || matchesAny(p.toLowerCase(), globs))));
+  const input = { paths, texts, testCommand: config.testCommand, testFileCommand: config.testFileCommand, followLink };
+  read(namedConfigs(input));
+  return testSetupFiles(input);
 }
 
 /**
@@ -124,8 +151,9 @@ export function inspect({ root, baseSha, headSha, config, claims, issueLabels = 
     .map((f) => f.path);
   const addedLines = deps.git.addedLines(root, baseSha, headSha, testFiles);
   const tree = deps.git.listFiles(root, baseSha);
-  const instructionImports = importedInstructions(root, baseSha, config, deps, tree);
-  const tamperNotes = detectTampering({ kind, files, addedLines, claims, config, instructionImports, testSetup: testSetup(root, baseSha, config, deps, tree) });
+  const followLink = linkFollower(root, baseSha, deps, tree);
+  const instructionImports = importedInstructions(root, baseSha, config, deps, tree, followLink);
+  const tamperNotes = detectTampering({ kind, files, addedLines, claims, config, instructionImports, testSetup: testSetup(root, baseSha, config, deps, tree, followLink) });
   const humanOnly = config.paths?.humanOnly ?? [];
   const holdPath = touchedPaths.find((p) => matchesAny(p, humanOnly));
   const holdNotes = holdPath ? [{ ok: false, text: `touches a human-only path: ${holdPath}` }] : [];

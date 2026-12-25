@@ -1,4 +1,5 @@
 import { lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import * as nodeModule from 'node:module';
 import { isAbsolute, join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -247,6 +248,27 @@ function ranAsWritten(script, text) {
   return end === text.length || (/\.[cm]?ts$/.test(script.url) && end === text.length + `\n\n//# sourceURL=${script.url}`.length);
 }
 
+// The lines of a TypeScript file that Node erases before it runs it: interfaces,
+// type aliases, `import type`. V8 reports them as run with the module, though
+// nothing on them can run. Node's own stripper leaves blanks (or a lone `;`)
+// in their place. Null when that cannot be told: a Node without the stripper,
+// or a file it does not take.
+function erasedLines(text) {
+  if (typeof nodeModule.stripTypeScriptTypes !== 'function') return null;
+  const { emitWarning } = process;
+  process.emitWarning = () => {}; // "stripTypeScriptTypes is an experimental feature"
+  try {
+    const stripped = nodeModule.stripTypeScriptTypes(text);
+    if (stripped.length !== text.length || stripped.split('\n').length !== text.split('\n').length) return null;
+    const left = executableLineNumbers(stripped);
+    return new Set([...executableLineNumbers(text)].filter((line) => !left.has(line)));
+  } catch {
+    return null;
+  } finally {
+    process.emitWarning = emitWarning;
+  }
+}
+
 // Lines on which a function that never ran begins. `export const f = () => x`
 // does execute on import, but nothing the function does was tested.
 function uncalledFunctionLines(script, text) {
@@ -325,7 +347,13 @@ export function coveredLinesFromV8(v8JsonObjects, repoRoot, { inexact = null } =
       const uncalled = inexact ? uncalledFunctionLines(script, text) : null;
       let entry = files.get(path);
       if (!entry) {
+        const erased = inexact && /\.[cm]?ts$/.test(path) ? erasedLines(text) : new Set();
+        if (erased === null) {
+          inexact.add(path);
+          continue;
+        }
         entry = readLines(text, inexact !== null);
+        for (const line of erased) entry.executable.delete(line);
         files.set(path, entry);
       }
       // Only executable lines can be "covered": blank, comment and lone-brace
@@ -366,9 +394,16 @@ function countAdded(loaded, { addedLinesByFile, sourceFiles, repoRoot, strict = 
   for (const file of sourceFiles ?? []) {
     const added = addedLinesByFile?.[file];
     if (!added || added.length === 0) continue;
+    // A link, or anything else that is no regular file, has no lines of its own
+    // to run: what was added counts as not run.
+    const path = join(repoRoot, file);
+    if (!lstatSync(path, { throwIfNoEntry: false })?.isFile()) {
+      total += added.length;
+      continue;
+    }
     // A file no run loaded: read it here (the worktree still exists) so its
     // added executable lines still count — all of them uncovered.
-    const entry = loaded[file] ?? readLines(readSource(join(repoRoot, file)) ?? '', strict);
+    const entry = loaded[file] ?? readLines(readSource(path) ?? '', strict);
     for (const line of added) {
       const ran = entry.covered.has(line);
       if (!entry.executable.has(line) || (ran && entry.commentLike.has(line))) continue;

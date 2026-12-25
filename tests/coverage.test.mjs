@@ -4,7 +4,9 @@
 // and an honest change whose tests do still merges.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import * as nodeModule from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -426,8 +428,52 @@ test('measureAddedLines: a link in place of a source file, dangling or not, is n
     assert.equal(measured('dangling.mjs', [1]), false);
     assert.equal(measured('absent.mjs', [1]), false, 'lines were added to a file that is not there');
     assert.equal(measured('absent.mjs', []), true, 'a deleted file');
+    const ratio = (f) => computeDiffCoverage({ sourceFiles: [f], v8Coverage: [], repoRoot: root, addedLinesByFile: { [f]: [1] } }).ratio;
+    assert.deepEqual(['live.mjs', 'dangling.mjs'].map(ratio), [0, 0], 'minDiffCoverage counts the link as not run');
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('measureAddedLines: TypeScript lines that Node erases are not run by loading the file', { skip: typeof nodeModule.stripTypeScriptTypes !== 'function' && 'this Node cannot run TypeScript' }, () => {
+  const root = mkdtempSync(join(tmpdir(), 'mergeproof-erased-'));
+  const measure = (text) => {
+    writeFileSync(join(root, 'm.mts'), text);
+    writeFileSync(join(root, 'run.mjs'), "import { ran } from './m.mts';\nran(1);\n");
+    const out = mkdtempSync(join(root, 'v8-'));
+    const res = spawnSync(process.execPath, ['--experimental-strip-types', join(root, 'run.mjs')], { encoding: 'utf8', env: { ...process.env, NODE_V8_COVERAGE: out } });
+    assert.equal(res.status, 0, res.stderr);
+    const lines = text.trimEnd().split('\n').map((_, i) => i + 1);
+    return measureAddedLines({ sourceFiles: ['m.mts'], addedLinesByFile: { 'm.mts': lines }, repoRoot: root, v8Coverage: readdirSync(out).map((f) => JSON.parse(readFileSync(join(out, f), 'utf8'))) });
+  };
+  const types = "import type { A } from './a.mts';\nexport interface Opt {\n  a: string; // é\n  b: A;\n}\ntype T =\n  | 'x'\n  | 'y';\n";
+  const ran = 'export const ran = (\n  a: number,\n  b?: T,\n) => a;\n';
+  try {
+    const warnings = [];
+    const onWarning = (w) => warnings.push(w.message);
+    process.on('warning', onWarning);
+    const dead = measure(`${types}${ran}export const dead = () => 1;\n`);
+    process.off('warning', onWarning);
+    assert.deepEqual([dead.total, dead.covered, dead.measured], [5, 4, true]);
+    assert.deepEqual(measure(`${types}${ran}`).ratio, 1);
+    assert.deepEqual(warnings, []);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('the diff holds no unchanged lines, whatever git is configured to add', () => {
+  const lines = (...changed) => Array.from({ length: 9 }, (_, i) => (changed.includes(i) ? `new${i}` : `old${i}`)).join('\n') + '\n';
+  const repo = createRepo({ ...BASE_FILES, 'a.mjs': lines(), 'b.mjs': 'x\n', 'n.mjs': `// \0\n${lines()}` });
+  try {
+    repo.git(['config', 'diff.interHunkContext', '5']);
+    const base = repo.git(['rev-parse', 'HEAD']);
+    repo.branch('agent/i').write({ 'a.mjs': lines(2, 5), 'b.mjs': 'x\ntest.skip();\n', 'n.mjs': `// \0\n${lines(2, 5)}` });
+    const head = repo.commit('chore: i');
+    assert.deepEqual(addedLines(repo.dir, base, head, ['a.mjs', 'b.mjs']), { 'a.mjs': ['new2', 'new5'], 'b.mjs': ['test.skip();'] });
+    assert.equal(changedFiles(repo.dir, base, head).find((f) => f.path === 'n.mjs').added, 2);
+  } finally {
+    repo.cleanup();
   }
 });
 
@@ -440,7 +486,7 @@ test('an asset name exempts only content that cannot be code', () => {
     repo.branch('agent/a');
     const files = {
       'real.png': bytes([0x89], 'PNG\r\n'), 'real.jpg': bytes([0xff, 0xd8, 0xff]), 'real.gif': bytes('GIF89a', [0x10, 0]), 'real.woff2': bytes('wOF2', [0, 1, 0, 0]),
-      'real.webp': bytes('RIFF', [0x1a, 2, 0, 0], 'WEBP'), 'real.pdf': bytes('%PDF-1.7\n'), 'real.zip': bytes('PK', [3, 4]),
+      'real.webp': bytes('RIFF', [0x1a, 2, 0, 0], 'WEBP'), 'real.pdf': bytes('%PDF-1.7\n'), 'real.zip': bytes('PK', [3, 4]), 'real.heic': bytes([0, 0, 0, 0x18], 'ftypheic'), 'real.7z': bytes('7z', [0xbc, 0xaf]), 'real.flac': bytes('fLaC', [0]),
       'byte.png': bytes('// ', [0], '\n', code), 'text.png': Buffer.from(code), 'poly.gif': bytes('GIF89a/*', [0], '*/=1;\n', code),
     };
     for (const [p, body] of Object.entries(files)) writeFileSync(join(repo.dir, p), body);

@@ -46,7 +46,7 @@ const CONTRACT = {
   'src/glob.mjs': ['matchesGlob', 'matchesAny'],
   'src/classify.mjs': ['KINDS', 'classifyKind', 'bucketPaths'],
   'src/tamper.mjs': ['TAMPER_RULES', 'SAFE_PATH', 'detectTampering', 'instructionImports'],
-  'src/testsetup.mjs': ['testSetupFiles'],
+  'src/testsetup.mjs': ['namedConfigs', 'testSetupFiles', 'traceLinks'],
   'src/assertions.mjs': ['assertsNothing'],
   'src/prove.mjs': ['proveChange', 'newTestFiles', 'unassertedTests'],
   'src/reasons.mjs': ['REASON_CODES', 'renderReason'],

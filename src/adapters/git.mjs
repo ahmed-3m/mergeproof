@@ -88,7 +88,7 @@ export function showFile(repoRoot, sha, path) {
 // it take a source file for binary. So only these may have no line count, and
 // only when their content cannot be JavaScript either: `require('./x.png')` runs
 // whatever text is in there.
-export const BINARY_ASSET = /\.(?:png|jpe?g|gif|webp|avif|ico|bmp|tiff?|pdf|woff2?|ttf|otf|eot|mp[34]|webm|ogg|wav|mov|zip|gz|tgz)$/i;
+export const BINARY_ASSET = /\.(?:png|jpe?g|gif|webp|avif|hei[cf]|jxl|ico|bmp|tiff?|psd|pdf|woff2?|ttf|otf|eot|mp[34]|m4[av]|webm|mkv|avi|mov|ogg|opus|wav|flac|aac|zip|gz|tgz|tar|bz2|xz|zst|7z|rar)$/i;
 
 // Whether this cannot be a JavaScript program: a control character, or bytes
 // that are not UTF-8 text, with nothing before it that could open the comment,
@@ -154,9 +154,13 @@ export function changedPaths(repoRoot, base, head) {
   return changedFiles(repoRoot, base, head).map((f) => f.path);
 }
 
-/** Unified diff with no context, limited to `paths` when given. `--text`: a NUL byte must not hide a file's lines. */
+/**
+ * Unified diff with no context, limited to `paths` when given. `--text`: a NUL
+ * byte must not hide a file's lines. Without the flag, a user's
+ * diff.interHunkContext puts unchanged lines into the hunks the parsers count.
+ */
 export function diff(repoRoot, base, head, paths = []) {
-  return git(repoRoot, ['diff', '-U0', '-M', '--text', '--no-color', '--no-ext-diff', base, head, '--', ...paths]).stdout;
+  return git(repoRoot, ['diff', '-U0', '--inter-hunk-context=0', '-M', '--text', '--no-color', '--no-ext-diff', base, head, '--', ...paths]).stdout;
 }
 
 /** { path: addedLines[] } for the given paths. */
