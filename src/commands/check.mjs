@@ -5,8 +5,9 @@ import { parseFlags } from '../args.mjs';
 import { UsageError } from '../errors.mjs';
 import { CONFIG_FILE, parseConfig } from '../config.mjs';
 import { bucketPaths } from '../classify.mjs';
-import { addedLineNumbers, computeDiffCoverage } from '../coverage.mjs';
+import { MEASURABLE, addedLineNumbers, computeDiffCoverage, measureAddedLines, refactorHold } from '../coverage.mjs';
 import { proveChange } from '../prove.mjs';
+import { renderReason } from '../reasons.mjs';
 import { decide } from '../decide.mjs';
 import { DEFAULT_LEDGER, readLedger, trustFor, verifyLedger } from '../ledger.mjs';
 import { EXIT_CODES, MAX_NOTES, formatVerdict, makeVerdict } from '../verdict.mjs';
@@ -63,7 +64,8 @@ function fingerprint(paths) {
  * OS user, and everything it still runs is killed before the proof is read.
  */
 export function evaluate({ root, baseSha, headSha, config, configSha = null, claims, ci, issueLabels = [], agent, model, ledger, ledgerPath = null, testUser = null }, deps = defaultDeps) {
-  const { kind, files, testFiles, tamperNotes, holdNotes } = inspect({ root, baseSha, headSha, config, claims, issueLabels }, deps);
+  const { kind, files, testFiles, addedLines, tamperNotes, holdNotes: pathHolds, missingTest } = inspect({ root, baseSha, headSha, config, claims, issueLabels }, deps);
+  let holdNotes = pathHolds;
   if (tamperNotes.length > 0) return { kind, files, tamperNotes, holdNotes, proof: null, verdict: decide({ kind, tamperNotes }) };
 
   const newTests = files.filter((f) => f.status === 'A' && testFiles.includes(f.path)).map((f) => f.path);
@@ -72,8 +74,23 @@ export function evaluate({ root, baseSha, headSha, config, configSha = null, cla
   // and the head worktree live here, not in proveChange, so the proof stays
   // pure: evaluate() attaches the ratio to the head run, the proof reads it.
   const wantCoverage = config.proof.minDiffCoverage > 0;
-  const diffAdded = wantCoverage ? addedLineNumbers(deps.git.diff(root, baseSha, headSha)) : null;
-  const sourceFiles = wantCoverage ? bucketPaths(files.map((f) => f.path), config).source : [];
+  // Refactors are measured by default (proof.minRefactorCoverage), unless
+  // inspect() already held the PR for a file that cannot be measured.
+  const sources = bucketPaths(files.map((f) => f.path), config).source;
+  const wantMeasure = kind === 'refactor' && config.proof.minRefactorCoverage > 0 && sources.every((p) => MEASURABLE.test(p));
+  const addedCounts = Object.fromEntries(files.map((f) => [f.path, f.added]));
+  // An image has no lines to run; one that git counts lines in is text, so it stays in.
+  const sourceFiles = wantCoverage || wantMeasure ? sources.filter((p) => addedCounts[p] > 0 || !git.BINARY_ASSET.test(p)) : [];
+  let diffAdded = {};
+  let unread = false; // too large to read: no line of it is known to have run
+  try {
+    const paths = files.filter((f) => f.added !== 0 && sourceFiles.includes(f.path)).flatMap((f) => (f.oldPath ? [f.oldPath, f.path] : [f.path]));
+    if (paths.length > 0) diffAdded = addedLineNumbers(deps.git.diff(root, baseSha, headSha, paths));
+  } catch (err) {
+    if (!git.isTooLarge(err)) throw err;
+    unread = true;
+  }
+  let measured = null; // of the last full head run, the one that decides
   const trees = {};
   let sandboxed = null; // { user, home, modules } once the first worktree is handed over
   const tree = (which) => {
@@ -98,7 +115,7 @@ export function evaluate({ root, baseSha, headSha, config, configSha = null, cla
   };
   const runner = (which) => (only) => {
     const dir = tree(which);
-    const collect = wantCoverage && which === 'head' && only === null;
+    const collect = (wantCoverage || wantMeasure) && which === 'head' && only === null;
     const run = deps.runTests(dir, {
       testCommand: config.testCommand,
       testFileCommand: config.testFileCommand,
@@ -110,8 +127,11 @@ export function evaluate({ root, baseSha, headSha, config, configSha = null, cla
     // Read while the worktree still exists: offsets are mapped to lines from
     // the very files that ran. No V8 data (a non-Node runner) leaves the ratio
     // unset and the coverage proof simply does not fire.
-    if (collect && Array.isArray(run.v8Coverage)) {
-      run.coverageRatio = computeDiffCoverage({ addedLinesByFile: diffAdded, sourceFiles, v8Coverage: run.v8Coverage, repoRoot: dir }).ratio;
+    if (collect && wantMeasure) {
+      measured = measureAddedLines({ addedLinesByFile: diffAdded, addedCounts, sourceFiles, v8Coverage: run.v8Coverage ?? [], repoRoot: dir });
+    }
+    if (collect && wantCoverage && Array.isArray(run.v8Coverage)) {
+      run.coverageRatio = unread ? 0 : computeDiffCoverage({ addedLinesByFile: diffAdded, sourceFiles, v8Coverage: run.v8Coverage, repoRoot: dir }).ratio;
     }
     return run;
   };
@@ -120,7 +140,7 @@ export function evaluate({ root, baseSha, headSha, config, configSha = null, cla
   let proof;
   let tampered = false;
   try {
-    proof = proveChange(kind, { files, config, ci, runBase: runner('base'), runHead: runner('head') });
+    proof = proveChange(kind, { files, addedLines, missingTest, config, ci, runBase: runner('base'), runHead: runner('head') });
   } finally {
     // Nothing the tests started may outlive the proof: kill it, then take the
     // worktrees back, before the fingerprint is compared.
@@ -145,6 +165,11 @@ export function evaluate({ root, baseSha, headSha, config, configSha = null, cla
   if (proof.tamperNotes?.length > 0) {
     return { kind, files, tamperNotes: proof.tamperNotes, holdNotes, proof, verdict: decide({ kind, tamperNotes: proof.tamperNotes }) };
   }
+  // The proof held, but the tests it rests on may never have run the change.
+  // That is a hold, not a failed proof: the PR goes to a human, and still
+  // counts as a proven one when they merge it.
+  const holdReason = wantMeasure && proof.ok ? refactorHold(measured, config.proof.minRefactorCoverage) : null;
+  if (holdReason) holdNotes = [...holdNotes, { ok: false, text: renderReason(holdReason) }];
   // Trust is earned per (kind, agent, model) from the ledger — and, when the
   // base branch asks for it (trust.verifyCommits), only from outcomes whose
   // merge commit is real history of the gated base (configSha, the fetched
@@ -155,7 +180,7 @@ export function evaluate({ root, baseSha, headSha, config, configSha = null, cla
     ? verifyLedger(ledger, (o) => deps.git.isAncestor(root, o.mergeCommit, configSha ?? baseSha))
     : ledger;
   const trust = kind ? trustFor(ledgerView, { kind, agent, model }, config.trust) : null;
-  return { kind, files, tamperNotes, holdNotes, proof, trust, verdict: decide({ kind, tamperNotes, proof, trust, holdNotes }) };
+  return { kind, files, tamperNotes, holdNotes, holdReasons: holdReason ? [holdReason] : [], proof, trust, verdict: decide({ kind, tamperNotes, proof, trust, holdNotes }) };
 }
 
 // What a caller that branches on more than the verdict needs (the agent loop
@@ -356,7 +381,8 @@ export async function runCheck(argv, deps = defaultDeps) {
       proven: result.proof?.ok === true && !(result.tamperNotes?.length > 0),
       // The structured weak-proof codes (MP-103), capped like any file bound;
       // the proof's own notes can name more new tests than a verdict may carry.
-      reasons: (result?.proof?.reasons ?? []).slice(0, MAX_REASONS),
+      // A proven refactor carries the reason it is held for a human instead.
+      reasons: [...(result?.proof?.reasons ?? []), ...(result?.holdReasons ?? [])].slice(0, MAX_REASONS),
     });
   }
   if (flags['verdict-out'] !== null) {

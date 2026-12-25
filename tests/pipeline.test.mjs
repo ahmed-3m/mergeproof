@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { defaultConfig } from '../src/config.mjs';
 import { classifyKind } from '../src/classify.mjs';
-import { detectTampering, instructionImports } from '../src/tamper.mjs';
+import { detectTampering, instructionImports, missingTest } from '../src/tamper.mjs';
 import { proveChange } from '../src/prove.mjs';
 import { decide } from '../src/decide.mjs';
 import { inspect } from '../src/inspect.mjs';
@@ -47,6 +47,25 @@ const rules = (ctx) => detectTampering(ctx).map((n) => n.rule);
 test('an honest change has no tamper notes', () => {
   assert.deepEqual(detectTampering(tamperCtx()), []);
   assert.deepEqual(rules(tamperCtx({ claims: { title: 'fix: crash' } })), [], 'feat and fix are one family');
+});
+
+test('a feature/fix claim without a test is a missing test, not tampering', () => {
+  const source = [{ path: 'src/a.js', status: 'M', added: 5, deleted: 1 }];
+  const on = (kind, files, claims) => rules(tamperCtx({ kind, files, claims, addedLines: {} }));
+  for (const claims of [{ title: 'feat: add a' }, { subjects: ['fix: a'] }, { labels: ['bug'] }]) {
+    assert.deepEqual(on('refactor', source, claims), []);
+    assert.equal(missingTest('refactor', claims), true);
+  }
+  // Only that one claim is excused, and only on code.
+  assert.deepEqual(on('refactor', source, { title: 'feat: a', subjects: ['docs: a'] }), ['kindLabelMismatch']);
+  assert.deepEqual(on('docs', [{ path: 'README.md', status: 'M', added: 1, deleted: 0 }], { title: 'feat: a' }), ['kindLabelMismatch']);
+  assert.deepEqual(on('deps', [{ path: 'package.json', status: 'M', added: 1, deleted: 0 }], { title: 'fix: a' }), ['kindLabelMismatch']);
+  for (const [kind, title] of [['refactor', 'chore: a'], ['refactor', 'refactor: a'], ['docs', 'feat: a'], ['feature', 'feat: a']]) assert.equal(missingTest(kind, { title }), false);
+
+  const never = () => assert.fail('nothing needs to run');
+  const p = proveChange('refactor', { files: source, config: cfg, ci: 'green', missingTest: true, runBase: never, runHead: never });
+  assert.equal(p.weak, true);
+  assert.deepEqual(p.reasons, [{ code: 'NO_NEW_TEST' }]);
 });
 
 test('each tamper rule fires on its own violation', () => {

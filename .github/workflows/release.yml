@@ -24,6 +24,11 @@ jobs:
         with:
           node-version: 22
           registry-url: https://registry.npmjs.org
+      # Before anything irreversible: the tag must name the version in the tree.
+      - name: Check that the tag matches the package version and changelog
+        env:
+          TAG: ${{ github.ref_name }}
+        run: node scripts/check-release.mjs "$TAG"
       - run: npm test
       - name: Publish to npm (provenance optional, re-runs tolerated)
         env:

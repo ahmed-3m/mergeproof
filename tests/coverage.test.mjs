@@ -4,17 +4,21 @@
 // and an honest change whose tests do still merges.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import * as nodeModule from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { addedLineNumbers, coveredLinesFromV8, computeDiffCoverage } from '../src/coverage.mjs';
+import { addedLineNumbers, coveredLinesFromV8, computeDiffCoverage, measureAddedLines, minPercent, refactorHold } from '../src/coverage.mjs';
 import { createRepo, testFile, FIXED_MATH, BASE_FILES } from './fixtures/repo.mjs';
 import { evaluate, defaultDeps } from '../src/commands/check.mjs';
 import { parseConfig } from '../src/config.mjs';
+import { addedLines, changedFiles, diff } from '../src/adapters/git.mjs';
 import { readLedger } from '../src/ledger.mjs';
 
 const SEEDED = readLedger(resolve('demo/ledger.json'));
+const CAN_STRIP = typeof nodeModule.stripTypeScriptTypes === 'function';
 const UNCOVERED_NOTE = /diff line coverage is \d+% \(needs 80%\)/;
 
 test('addedLineNumbers reads multi-file, multi-hunk diffs, with or without context', () => {
@@ -296,6 +300,11 @@ test('honest changes whose tests execute the new code still merge', () => {
     assert.equal(bugfix.verdict.verdict, 'MERGE', JSON.stringify(bugfix.verdict));
     assert.equal(bugfix.proof.ok, true);
 
+    // The same with an image beside it; code in a file named like one is not an image.
+    const beside = (body) => gate({ 'src/math.mjs': FIXED_MATH, 'src/x.png': body, 'tests/mul.test.mjs': testFile('mul by 3', ['assert.equal(mul(3, 2), 6);']) }, 'fix: mul by 3', ['bug']);
+    assert.equal(beside('\0\n\n\n').verdict.verdict, 'MERGE');
+    assert.equal(beside('module.exports = () => {\n  const a = 1;\n  return a;\n};\n').verdict.verdict, 'RETRY');
+
     // Refactor: the rewritten line runs in the existing suite.
     const refactor = gate(
       { 'src/math.mjs': BASE_FILES['src/math.mjs'].replace('return a + b;', 'return [a, b].reduce((x, y) => x + y, 0);') },
@@ -311,9 +320,9 @@ test('honest changes whose tests execute the new code still merge', () => {
   }
 });
 
-test('minDiffCoverage is off by default: the pre-registered scenarios behave identically', () => {
-  // The demo ledger trusts refactor; an uncalled function is no proof failure
-  // unless the repo opted into the coverage floor.
+test('minDiffCoverage is off by default: an uncalled function never fails a proof, minRefactorCoverage holds it', () => {
+  // The demo ledger trusts refactor. Without the diff floor the proof holds,
+  // so this is a human's call (HUMAN), not the agent's to redo (RETRY).
   const repo = createRepo();
   try {
     const baseSha = repo.git(['rev-parse', 'HEAD']);
@@ -328,9 +337,280 @@ test('minDiffCoverage is off by default: the pre-registered scenarios behave ide
       },
       defaultDeps,
     );
-    assert.equal(result.verdict.verdict, 'MERGE', JSON.stringify(result.verdict));
+    assert.equal(result.verdict.verdict, 'HUMAN', JSON.stringify(result.verdict));
+    assert.equal(result.verdict.notes[0].text, 'existing tests run 0% of the added lines (needs 80%)');
+    assert.deepEqual(result.proof.reasons, []);
     assert.equal(result.proof.ok, true);
   } finally {
     repo.cleanup();
+  }
+});
+
+// --- proof.minRefactorCoverage: existing tests must run what a refactor adds ---
+
+function measure(files, scripts, added = null) {
+  const root = mkdtempSync(join(tmpdir(), 'mergeproof-measure-'));
+  try {
+    for (const [p, text] of Object.entries(files)) {
+      mkdirSync(dirname(join(root, p)), { recursive: true });
+      writeFileSync(join(root, p), text);
+    }
+    const url = (p) => pathToFileURL(join(root, p)).href;
+    const result = scripts.map(([p, end, ranges = []]) => ({
+      url: url(p),
+      functions: [{ ranges: [{ startOffset: 0, endOffset: typeof end === 'function' ? end(url(p)) : end, count: 1 }] }, ...ranges.map(([startOffset, endOffset, count]) => ({ ranges: [{ startOffset, endOffset, count }] }))],
+    }));
+    const sourceFiles = Object.keys(files).filter((p) => p.startsWith('src/'));
+    const addedLinesByFile = added ?? Object.fromEntries(sourceFiles.map((p) => [p, files[p].split('\n').map((_, i) => i + 1)]));
+    return measureAddedLines({ addedLinesByFile, sourceFiles, v8Coverage: [{ result }], repoRoot: root });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+test('measureAddedLines only trusts coverage of the text on disk', () => {
+  const text = 'export const a = 1;\n';
+  const files = { 'src/a.mjs': text, 'tests/a.test.mjs': text };
+  const seen = (scripts, f = files) => {
+    const m = measure(f, scripts);
+    return [m.covered, m.total, m.measured];
+  };
+  assert.deepEqual(seen([['src/a.mjs', text.length]]), [1, 1, true]);
+  assert.deepEqual(seen([['tests/a.test.mjs', text.length]]), [0, 1, true], 'a file nothing loaded is 0%, not unknown');
+  assert.deepEqual(seen([]), [0, 1, false], 'no data at all: not a Node runner');
+  assert.deepEqual(seen([['src/a.mjs', text.length + 900], ['tests/a.test.mjs', text.length + 900]]), [0, 1, false], 'vitest runs a rewritten copy');
+  assert.deepEqual(seen([['src/a.mjs', text.length + 900], ['tests/a.test.mjs', text.length]]), [0, 1, false], 'only the source was transformed');
+  assert.deepEqual(seen([['src/a.mjs', text.length + 900], ['src/a.mjs', text.length]]), [1, 1, true], 'one process ran it as written');
+  // Node's own type stripping keeps the offsets and appends a sourceURL comment.
+  const stripped = (url) => text.length + `\n\n//# sourceURL=${url}`.length;
+  // A Node without the stripper (18) cannot tell which lines it erases: a hold.
+  assert.deepEqual(seen([['src/a.ts', stripped]], { 'src/a.ts': text }), CAN_STRIP ? [1, 1, true] : [0, 1, false]);
+  assert.deepEqual(seen([['src/a.mjs', stripped]], { 'src/a.mjs': text }), [0, 1, false]);
+  // Nothing executable added: there is nothing to run.
+  assert.equal(measure({ 'src/a.mjs': '// note\n\n' }, []).measured, true);
+  assert.equal(measure(files, [], {}).measured, true);
+});
+
+test('measureAddedLines: code dressed as a comment still counts, comments never do', () => {
+  const lines = (src, added) => measure({ 'src/a.mjs': src }, [['src/a.mjs', src.length, [[src.indexOf('() =>'), src.lastIndexOf('1') + 1, 0]]]], { 'src/a.mjs': added });
+  assert.deepEqual(lines('/*\n// */ export const f = () => 1; /*\n*/\n', [2]), { total: 1, covered: 0, ratio: 0, measured: true });
+  assert.deepEqual(lines('const s = `\n// ${(() => 1)}\n`;\n', [2]), { total: 1, covered: 0, ratio: 0, measured: true });
+  for (const jsx of ['// {run()}', '// <Run />']) {
+    assert.deepEqual(measure({ 'src/v.js': `${jsx}\n` }, []), { total: 1, covered: 0, ratio: 0, measured: false }, `${jsx} is live code in JSX`);
+  }
+  assert.equal(measure({ 'src/v.js': '// a note\n' }, []).total, 0);
+  const padded = `/* pad\n${'pad\n'.repeat(20)}*/\nexport const f = () => 1;\n`;
+  assert.deepEqual(lines(padded, padded.split('\n').map((_, i) => i + 1)), { total: 1, covered: 0, ratio: 0, measured: true }, 'padding does not dilute');
+  for (const unit of ['/*', '`', "'\\", '/*\'`"']) {
+    const start = Date.now();
+    measure({ 'src/a.mjs': unit.repeat(200_000) }, []);
+    assert.ok(Date.now() - start < 5000, `a long line of ${unit} is scanned in one pass`);
+  }
+  for (const newline of ['\r', '\u2028', '\u2029']) assert.equal(lines(`// x${newline}export const f = () => 1;\n`, [1]).measured, false);
+  assert.equal(lines('// x\r\nexport const f = () => 1;\r\n', [1]).measured, true, 'CRLF is an ordinary line end');
+});
+
+test('measureAddedLines: a diff that shows fewer lines than git counts is not measured', () => {
+  const v8Coverage = [];
+  const input = { sourceFiles: ['src/a.mjs'], v8Coverage, repoRoot: tmpdir(), addedLinesByFile: {} };
+  assert.equal(measureAddedLines({ ...input, addedCounts: { 'src/a.mjs': 3 } }).measured, false);
+  assert.equal(measureAddedLines({ ...input, addedCounts: { 'src/a.mjs': NaN } }).measured, false);
+  assert.equal(measureAddedLines({ ...input, addedCounts: { 'src/a.mjs': 0 } }).measured, true);
+});
+
+test('measureAddedLines: a link in place of a source file, dangling or not, is not measured', () => {
+  const root = mkdtempSync(join(tmpdir(), 'mergeproof-link-'));
+  try {
+    mkdirSync(join(root, 'real'));
+    // Junctions need no privilege on Windows; elsewhere the type is ignored.
+    symlinkSync(join(root, 'real'), join(root, 'live.mjs'), 'junction');
+    symlinkSync(join(root, 'gone'), join(root, 'dangling.mjs'), 'junction');
+    const measured = (f, lines) => measureAddedLines({ sourceFiles: [f], v8Coverage: [], repoRoot: root, addedLinesByFile: { [f]: lines } }).measured;
+    assert.equal(measured('live.mjs', [1]), false);
+    assert.equal(measured('dangling.mjs', [1]), false);
+    assert.equal(measured('absent.mjs', [1]), false, 'lines were added to a file that is not there');
+    assert.equal(measured('absent.mjs', []), true, 'a deleted file');
+    const ratio = (f) => computeDiffCoverage({ sourceFiles: [f], v8Coverage: [], repoRoot: root, addedLinesByFile: { [f]: [1] } }).ratio;
+    assert.deepEqual(['live.mjs', 'dangling.mjs'].map(ratio), [0, 0], 'minDiffCoverage counts the link as not run');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('measureAddedLines: TypeScript lines that Node erases are not run by loading the file', { skip: !CAN_STRIP && 'this Node cannot run TypeScript' }, async () => {
+  const root = mkdtempSync(join(tmpdir(), 'mergeproof-erased-'));
+  const measure = (text) => {
+    writeFileSync(join(root, 'm.mts'), text);
+    writeFileSync(join(root, 'run.mjs'), "import { ran } from './m.mts';\nran(1);\n");
+    const out = mkdtempSync(join(root, 'v8-'));
+    const res = spawnSync(process.execPath, ['--experimental-strip-types', join(root, 'run.mjs')], { encoding: 'utf8', env: { ...process.env, NODE_V8_COVERAGE: out } });
+    assert.equal(res.status, 0, res.stderr);
+    const lines = text.trimEnd().split('\n').map((_, i) => i + 1);
+    return measureAddedLines({ sourceFiles: ['m.mts'], addedLinesByFile: { 'm.mts': lines }, repoRoot: root, v8Coverage: readdirSync(out).map((f) => JSON.parse(readFileSync(join(out, f), 'utf8'))) });
+  };
+  const types = "import type { A } from './a.mts';\nexport interface Opt {\n  a: string; // é\n  b: A;\n}\ntype T =\n  | 'x'\n  | 'y';\n";
+  const ran = 'export const ran = (\n  a: number,\n  b?: T,\n) => a;\n';
+  try {
+    const warnings = [];
+    const onWarning = (w) => warnings.push(w.message);
+    process.on('warning', onWarning);
+    const dead = measure(`${types}${ran}export const dead = () => 1;\n`);
+    await new Promise((done) => setImmediate(done)); // warnings are emitted on a later tick
+    process.off('warning', onWarning);
+    assert.deepEqual([dead.total, dead.covered, dead.measured], [5, 4, true]);
+    assert.deepEqual(measure(`${types}${ran}`).ratio, 1);
+    assert.deepEqual(warnings, []);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('the diff holds no unchanged lines, whatever git is configured to add', () => {
+  const lines = (...changed) => Array.from({ length: 9 }, (_, i) => (changed.includes(i) ? `new${i}` : `old${i}`)).join('\n') + '\n';
+  const repo = createRepo({ ...BASE_FILES, 'a.mjs': lines(), 'b.mjs': 'x\n', 'n.mjs': `// \0\n${lines()}` });
+  try {
+    repo.git(['config', 'diff.interHunkContext', '5']);
+    const base = repo.git(['rev-parse', 'HEAD']);
+    repo.branch('agent/i').write({ 'a.mjs': lines(2, 5), 'b.mjs': 'x\ntest.skip();\n', 'n.mjs': `// \0\n${lines(2, 5)}` });
+    const head = repo.commit('chore: i');
+    assert.deepEqual(addedLines(repo.dir, base, head, ['a.mjs', 'b.mjs']), { 'a.mjs': ['new2', 'new5'], 'b.mjs': ['test.skip();'] });
+    assert.equal(changedFiles(repo.dir, base, head).find((f) => f.path === 'n.mjs').added, 2);
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test('an asset name exempts only content that cannot be code', () => {
+  const repo = createRepo();
+  const bytes = (...parts) => Buffer.concat([...parts.map((p) => Buffer.from(p)), Buffer.from('\0\n\n\n')]);
+  const code = 'module.exports = () => 1;\n';
+  try {
+    const base = repo.git(['rev-parse', 'HEAD']);
+    repo.branch('agent/a');
+    const files = {
+      'real.png': bytes([0x89], 'PNG\r\n'), 'real.jpg': bytes([0xff, 0xd8, 0xff]), 'real.gif': bytes('GIF89a', [0x10, 0]), 'real.woff2': bytes('wOF2', [0, 1, 0, 0]),
+      'real.webp': bytes('RIFF', [0x1a, 2, 0, 0], 'WEBP'), 'real.pdf': bytes('%PDF-1.7\n'), 'real.zip': bytes('PK', [3, 4]), 'real.heic': bytes([0, 0, 0, 0x18], 'ftypheic'), 'real.7z': bytes('7z', [0xbc, 0xaf]), 'real.flac': bytes('fLaC', [0]),
+      'byte.png': bytes('// ', [0], '\n', code), 'text.png': Buffer.from(code), 'poly.gif': bytes('GIF89a/*', [0], '*/=1;\n', code),
+    };
+    for (const [p, body] of Object.entries(files)) writeFileSync(join(repo.dir, p), body);
+    const head = repo.commit('feat: assets');
+    const added = Object.fromEntries(changedFiles(repo.dir, base, head).map((f) => [f.path, f.added]));
+    for (const p of Object.keys(files)) assert.equal(added[p] === 0, p.startsWith('real'), `${p}: ${added[p]}`);
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test('files and diffs too large to read get a verdict, not a crash', () => {
+  const repo = createRepo();
+  const tooLarge = () => { throw Object.assign(new Error('spawnSync git ENOBUFS'), { code: 'ENOBUFS' }); };
+  const run = (config, baseSha, headSha, title, overGit = {}) =>
+    evaluate({ root: repo.dir, baseSha, headSha, config, claims: { subjects: [title] }, ci: 'green', agent: 'claude-code', model: 'glm-5.2', ledger: SEEDED }, { ...defaultDeps, git: { ...defaultDeps.git, ...overGit } });
+  const texts = (res) => res.tamperNotes.map((n) => n.text);
+  try {
+    const base = repo.git(['rev-parse', 'HEAD']);
+    const config = parseConfig(repo.git(['show', `${base}:.mergeproof.json`]));
+    // Just over the 64 MiB the gate reads from one command.
+    const big = (start, fill) => Buffer.concat([Buffer.from(start, 'latin1'), Buffer.alloc(65 * 1024 * 1024, fill)]);
+    repo.branch('agent/big').write({ 'src/math.mjs': `// math\n${BASE_FILES['src/math.mjs']}` });
+    writeFileSync(join(repo.dir, 'logo.png'), big('\x89PNG\0', 'x\n'));
+    const assets = repo.commit('chore: media');
+    assert.deepEqual(changedFiles(repo.dir, base, assets).map((f) => [f.path, f.added]), [['logo.png', 0], ['src/math.mjs', 1]]);
+    const strict = { ...config, proof: { ...config.proof, minDiffCoverage: 0.8, minRefactorCoverage: 0 } };
+    assert.match(JSON.stringify(run(config, base, assets, 'chore: media').verdict), /"HUMAN".*cannot measure whether tests run logo\.png/, 'like a small image');
+    assert.equal(run(strict, base, assets, 'chore: media').verdict.verdict, 'MERGE', 'the image is not in the share of lines run');
+
+    // Not an asset: its lines count, though nothing can show them. A video next to the tests has none.
+    writeFileSync(join(repo.dir, 'tests/clip.mp4'), big('\0\0\0 ftyp', 'x\n'));
+    writeFileSync(join(repo.dir, 'lib.wasm'), big('\0asm', `${'x'.repeat(1023)}\n`));
+    const wasm = repo.commit('chore: wasm');
+    const count = (from, to) => changedFiles(repo.dir, from, to).map(({ path, status, added, deleted }) => [path, status, added, deleted]);
+    assert.deepEqual(count(assets, wasm), [['lib.wasm', 'A', 65 * 1024, 0], ['tests/clip.mp4', 'A', 0, 0]]);
+    assert.deepEqual(count(wasm, assets), [['lib.wasm', 'D', 0, 65 * 1024], ['tests/clip.mp4', 'D', 0, 0]]);
+    assert.deepEqual(texts(run(config, assets, wasm, 'chore: wasm')), [`diff is ${65 * 1024} lines (limit ${config.limits.maxDiffLines})`]);
+
+    writeFileSync(join(repo.dir, 'lib.wasm'), '');
+    const empty = repo.commit('chore: empty');
+    assert.deepEqual(count(wasm, empty), [['lib.wasm', 'M', 0, 65 * 1024]]);
+    assert.deepEqual(count(empty, wasm), [['lib.wasm', 'M', 65 * 1024, 0]]);
+
+    // One endless line passes the line limit, but nobody read it.
+    repo.git(['checkout', '--quiet', '-B', 'agent/line', base]);
+    repo.write({ 'src/math.mjs': `// math\n${BASE_FILES['src/math.mjs']}` });
+    const line = repo.commit('chore: line');
+    assert.match(JSON.stringify(run(config, base, line, 'chore: line', { diff: tooLarge }).verdict), /"HUMAN".*could not measure/);
+    assert.equal(run(strict, base, line, 'chore: line').verdict.verdict, 'MERGE');
+    assert.equal(run(strict, base, line, 'chore: line', { diff: tooLarge }).verdict.verdict, 'RETRY');
+    const unread = run(config, base, line, 'chore: line', { addedLines: tooLarge });
+    assert.deepEqual([unread.verdict.verdict, ...texts(unread)], ['HUMAN', 'the diff of the test files is too large to read']);
+    assert.throws(() => run(config, base, line, 'chore: line', { addedLines: () => { throw new Error('git broke'); } }), /git broke/, 'any other error still stops the gate');
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test('a NUL byte hides no lines from the diff, the size limit or the skip rule', () => {
+  const repo = createRepo();
+  try {
+    const base = repo.git(['rev-parse', 'HEAD']);
+    repo.branch('agent/n').write({ 'src/n.mjs': `// \0\n${'0;\n'.repeat(9)}`, 'tests/n.test.mjs': '// \0\ntest.skip();\n', 'logo.png': '\0\n\n\n' }); // no program starts with a NUL
+    const head = repo.commit('chore: n');
+    const added = Object.fromEntries(changedFiles(repo.dir, base, head).map((f) => [f.path, f.added]));
+    assert.deepEqual(added, { 'src/n.mjs': 10, 'tests/n.test.mjs': 2, 'logo.png': 0 });
+    assert.equal(addedLineNumbers(diff(repo.dir, base, head))['src/n.mjs'].length, 10);
+    assert.deepEqual(addedLines(repo.dir, base, head, ['tests/n.test.mjs'])['tests/n.test.mjs'][1], 'test.skip();');
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test('a line that begins a function nothing called does not count as run', () => {
+  const text = 'export const used = () => 1;\nexport const dead = () => 2;\n';
+  const at = (s) => [text.indexOf(s), text.indexOf(s) + s.length];
+  const scripts = [['src/a.mjs', text.length, [[...at('() => 1'), 3], [...at('() => 2'), 0]]]];
+  assert.deepEqual(measure({ 'src/a.mjs': text }, scripts), { total: 2, covered: 1, ratio: 0.5, measured: true });
+});
+
+test('refactorHold: off, nothing added, unmeasured, below, at the minimum', () => {
+  const seen = (ratio, over = {}) => ({ total: 10, covered: ratio * 10, ratio, measured: true, ...over });
+  assert.equal(refactorHold(seen(0), 0), null);
+  assert.equal(refactorHold(seen(1, { total: 0, measured: true }), 0.8), null);
+  assert.deepEqual(refactorHold(null, 0.8), { code: 'REFACTOR_UNMEASURED' }, 'no answer is never a pass');
+  assert.deepEqual(refactorHold(seen(1, { measured: false }), 0.8), { code: 'REFACTOR_UNMEASURED' });
+  assert.deepEqual(refactorHold(seen(0.799), 0.8), { code: 'REFACTOR_UNCOVERED', pct: 79, minPct: 80 });
+  assert.equal(refactorHold(seen(0.8), 0.8), null);
+  for (let i = 1; i <= 100; i++) assert.equal(minPercent(i / 100), i);
+  assert.equal(minPercent(0.804), 81, 'the percentage shown is always below the one needed');
+});
+
+test('a refactor merges on its own only when existing tests run the added lines', () => {
+  const add = BASE_FILES['src/math.mjs'];
+  const arrow = { 'src/math.mjs': `${add}export const half = (n) => n / 3;\n` };
+  const covered = { 'src/math.mjs': add.replace('return a + b;', 'const sum = a + b;\n  return sum;') };
+  const cases = [
+    ['covered lines', covered, {}, 'MERGE', null],
+    ['a one-line function nothing calls', arrow, {}, 'HUMAN', /existing tests run 0% of the added lines \(needs 80%\)/],
+    ['a comment', { 'src/math.mjs': `// math\n${add}` }, {}, 'MERGE', null],
+    ['a file of another language', { ...covered, 'src/tool.py': 'print(1)\n' }, {}, 'HUMAN', /cannot measure whether tests run src\/tool\.py/],
+    ['code behind a NUL byte', { 'src/new.mjs': '// \0\nexport const x = () => 1;\n' }, {}, 'HUMAN', /existing tests run 0% of the added lines/],
+    ['the rule turned off', arrow, { proof: { minRefactorCoverage: 0 } }, 'MERGE', null],
+    ['a runner that is not Node', covered, { blind: true }, 'HUMAN', /could not measure whether existing tests run the added lines/],
+  ];
+  for (const [name, change, { blind = false, proof }, expected, note] of cases) {
+    const repo = createRepo(undefined, proof ? { proof } : undefined);
+    try {
+      const baseSha = repo.git(['rev-parse', 'HEAD']);
+      const config = parseConfig(repo.git(['show', `${baseSha}:.mergeproof.json`]));
+      repo.branch('agent/r').write(change);
+      const headSha = repo.commit('chore: tidy');
+      const deps = blind ? { ...defaultDeps, runTests: (...a) => ({ ...defaultDeps.runTests(...a), v8Coverage: undefined }) } : defaultDeps;
+      const res = evaluate({ root: repo.dir, baseSha, headSha, config, claims: { subjects: ['chore: tidy'] }, ci: 'green', agent: 'claude-code', model: 'glm-5.2', ledger: SEEDED }, deps);
+      const why = `${name}: ${JSON.stringify(res.verdict)}`;
+      assert.equal(res.verdict.verdict, expected, why);
+      assert.equal(res.proof.ok, true, `${name}: a hold is not a failed proof`);
+      if (note) assert.match(res.verdict.notes[0].text, note, why);
+    } finally {
+      repo.cleanup();
+    }
   }
 });

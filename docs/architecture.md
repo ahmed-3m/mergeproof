@@ -59,7 +59,9 @@ Feature and bugfix have the same proof, so the label only picks the trust bucket
 
 ## Tamper rules
 
-`unsafePath` (file names outside `[A-Za-z0-9_@+./-]`, or starting with `-`), `gateFilesEdited`, `existingTestEdited` (modified or renamed), `existingTestDeleted`, `skipMarkerAdded` (`.skip`, `.only`, `.todo`, `xit`, `@pytest.mark.skip`...), `kindLabelMismatch`, `diffTooLarge` (lockfiles don't count). Rules are plain functions in `TAMPER_RULES`, so new ones drop in as agents adapt.
+`unsafePath` (file names outside `[A-Za-z0-9_@+./-]`, or starting with `-`), `gateFilesEdited`, `existingTestEdited` (modified or renamed), `existingTestDeleted`, `testConfigEdited` (a runner config or setup file added, edited, renamed or deleted), `skipMarkerAdded` (`.skip`, `.only`, `.todo`, `xit`, `@pytest.mark.skip`...), `kindLabelMismatch` (except a feature or fix claim on a `refactor`, see below), `diffTooLarge` (lockfiles don't count). Rules are plain functions in `TAMPER_RULES`, so new ones drop in as agents adapt.
+
+A PR that claims to be a feature or fix (`feat:`, `fix:`, a `bug` label) but changes code without adding a test is a `refactor` by its paths. That mismatch is not a disguise, because the claim asks for the stricter proof, so it is a weak proof instead of tampering: `RETRY`, reason `NO_NEW_TEST`, before any test runs. A docs or deps claim on code, and a feature claim on docs or deps, stay tampering. `apply` derives the same fact again.
 
 `testCountDropped` needs the suite output, not the diff, so the refactor, feature and bugfix proofs find it instead of the path rules: a PR may not edit or delete existing test files, but it can still make cases disappear — a test file that generates its cases from a list in `src/`, where the PR deletes entries. Each of those proofs runs the full suite on base and head and counts test cases (`parseTestCount` in the runner adapter: node:test spec and TAP, jest, vitest, pytest; when a run reports several summaries, the last one counts). The base tree has the PR's new test files checked out, so an honest feature or bugfix PR counts the same cases on both sides (its new tests just fail on base). Fewer cases on head than base is tampering → `HUMAN`, and the PR is not logged. When either side's count does not parse, the check is skipped, so unknown runners keep working.
 
@@ -68,7 +70,7 @@ Feature and bugfix have the same proof, so the label only picks the trust bucket
 | Kind | Proof |
 |---|---|
 | feature, bugfix | Every new test file fails on base `baseFailRuns` of `baseFailRuns` runs and passes on head `headPassRuns` of `headPassRuns` runs, run with `testFileCommand <file>` |
-| refactor | Full suite (`testCommand`) green on base and on head; the counted test cases must not drop |
+| refactor | Full suite (`testCommand`) green on base and on head; the counted test cases must not drop. Merging without a human also needs `proof.minRefactorCoverage`, below |
 | docs | Nothing to run |
 | deps | Nothing to run; never merged |
 
@@ -76,7 +78,20 @@ Then every kind except deps needs CI green. Without a CI result (local preflight
 
 Feature and bugfix changes get the same count check: their base worktree carries the PR's new (and there failing) test files, so a base full-suite count is comparable to head's — the base suite being red does not matter, only its count is read.
 
-`proof.minDiffCoverage` (default `0`, off) is the floor on the share of the PR's added executable source lines the head suite must actually execute, measured from raw V8 coverage (`NODE_V8_COVERAGE`) the runner collects on head full-suite runs. `src/coverage.mjs` parses the diff for added lines, maps V8's nested ranges to lines (the innermost range covering a line decides; blank, `//`-comment and lone closing-punctuation lines never count), and merges every test process's data — a changed source file nothing even imported counts as fully uncovered. Below the floor the proof is weak (`RETRY`, reason `DIFF_UNCOVERED`); a runner that produces no V8 data (a non-Node suite) leaves the ratio unset and the check never fires, so the key only belongs in Node repos. Because `NODE_V8_COVERAGE` is written by the test child process itself, this floor guards against lazy or untested agent additions, not against a deliberately hostile test forging coverage JSON.
+`proof.minDiffCoverage` (default `0`, off) is the floor on the share of the PR's added executable source lines the head suite must actually execute, measured from raw V8 coverage (`NODE_V8_COVERAGE`) the runner collects on head full-suite runs. `src/coverage.mjs` parses the diff for added lines, maps V8's nested ranges to lines (the innermost range covering a line decides; blank, `//`-comment and lone closing-punctuation lines never count), and merges every test process's data — a changed source file nothing even imported, or a symlink in place of one, counts as fully uncovered. Below the floor the proof is weak (`RETRY`, reason `DIFF_UNCOVERED`); a runner that produces no V8 data (a non-Node suite) leaves the ratio unset and the check never fires, so the key only belongs in Node repos. Because `NODE_V8_COVERAGE` is written by the test child process itself, this floor guards against lazy or untested agent additions, not against a deliberately hostile test forging coverage JSON.
+
+`proof.minRefactorCoverage` (default `0.8`, `0` turns it off) is what stops new, untested code from merging as a refactor: "the suite is still green" says nothing about lines the suite never runs. It uses the same V8 coverage, on the full suite run on head, with these differences:
+
+- It holds the PR for a human (`HUMAN`), like `paths.humanOnly`. The proof still counts as held, so a refactor a human merges still earns trust.
+- Data that cannot be trusted is a hold too, never a pass. V8 offsets only fit the file on disk when Node ran that very text, so an entry whose length differs is not used. That covers plain JavaScript and Node's own TypeScript type stripping. Vitest and tsx run a rewritten copy (checked), so refactors in those repos always go to a human; so does any other runner that transforms the code, and any runner that is not Node.
+- A changed source file that is not JavaScript or TypeScript (Python, Go, CSS, YAML, ...) is a hold without measuring, which `inspect()` decides for both `check` and `apply`.
+- A line on which a never-called function begins does not count as run, although `export const f = () => x` does execute on import. Neither does a comment that ran past: comment lines never raise the share, and a `//` line that may hide code (it closes a block comment, or sits in a template string or JSX) counts when it did not run. So a block comment added to a file or function the tests never run is a hold too.
+- TypeScript lines that Node erases before it runs the file (interfaces, type aliases, `import type`) do not count at all, although V8 reports them as run. Node's own stripper finds them; a file it cannot process, or a Node without it, is a hold.
+- A file whose added lines cannot be told is a hold: the diff shows another number of lines than git counts, the file has a line terminator only JavaScript knows (a lone CR, U+2028, U+2029), or it is a symlink.
+
+Only added lines count: a refactor that adds nothing executable (plain `//` comments, deletions) is not held. The gate job passes the reason (`REFACTOR_UNCOVERED` with its percentages, or `REFACTOR_UNMEASURED`) in the verdict file next to `proven: true`; `apply` renders it, and refuses a file that says `MERGE` beside one. The limits are those of any coverage check: a line that ran was not necessarily checked, up to 20% may never have run (trivial statements that do run can pad the rest), and hostile code in the test run could forge the data.
+
+Before a feature or bugfix proof runs anything, each new test file is scanned for an assertion (`src/assertions.mjs`; JavaScript, TypeScript, Python and Go only). "Fails on base" is also true of a test that only imports the new module, so a file with no assertion, or only assertions on constants such as `assert.ok(true)`, is a weak proof (`RETRY`, reason `NO_ASSERTION`). The scan is text only and generous: anything that may be an assertion counts, and other languages are never flagged. It does not judge whether an assertion is about the change; a test that asserts something true but irrelevant still passes, which `proof.minDiffCoverage` narrows in Node repos. `apply` repeats the scan, so a verdict file cannot claim a proof without it.
 
 ## Decision table
 
@@ -85,9 +100,10 @@ Feature and bugfix changes get the same count check: their base worktree carries
 | Any tamper note | `HUMAN` |
 | Kind is `deps` | `HUMAN` |
 | No kind fits the paths | `HUMAN` |
-| Proof is weak (CI red, new test passes on base, flaky, no new test) | `RETRY` |
+| Proof is weak (CI red, new test passes on base or asserts nothing, flaky, no new test) | `RETRY` |
 | Proof is impossible (suite already red on base) | `HUMAN` |
 | Touches a `paths.humanOnly` path (proof still runs, so a weak proof still gets `RETRY`) | `HUMAN` |
+| A refactor whose added lines the existing tests do not run, or that cannot be measured (`proof.minRefactorCoverage`) | `HUMAN` |
 | Kind not trusted for this agent and model | `HUMAN` |
 | Otherwise | `MERGE` |
 
@@ -103,7 +119,8 @@ v1 reads plain JSON, so the gate needs no parser of its own. YAML may come later
   "testCommand": "npm test",
   "testFileCommand": "node --test",
   "paths": {
-    "tests": ["test/**", "tests/**", "**/*.test.*", "**/*.spec.*"],
+    "tests": ["**/test/**", "**/tests/**", "**/__tests__/**", "spec/**", "**/*.test.*", "**/*.spec.*", "**/*.cy.*"],
+    "testConfig": ["vitest.config.*", "vite.config.*", "vitest.setup.*", "jest.config.*", "jest.setup.*", ".mocharc*", "playwright.config.*", "conftest.py", "pytest.ini", "tox.ini"],
     "testSupport": ["**/fixtures/**", "**/__fixtures__/**", "**/__snapshots__/**", "**/__mocks__/**", "**/helpers/**", "**/*.snap", "**/*.json"],
     "docs": ["docs/**", "**/*.md"],
     "manifests": ["package.json", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml"],
@@ -111,7 +128,7 @@ v1 reads plain JSON, so the gate needs no parser of its own. YAML may come later
   },
   "issueLabels": { "bugfix": ["bug"] },
   "limits": { "maxDiffLines": 300, "testTimeoutSec": 600, "ciWaitSec": 600 },
-  "proof": { "baseFailRuns": 2, "headPassRuns": 3, "headReruns": 1, "minDiffCoverage": 0 },
+  "proof": { "baseFailRuns": 2, "headPassRuns": 3, "headReruns": 1, "minDiffCoverage": 0, "minRefactorCoverage": 0.8 },
   "trust": { "minOutcomes": 10, "minCleanRate": 0.9, "revertWindowDays": 14, "verifyCommits": false },
   "agents": { "logins": [], "branchPrefixes": ["agent/"], "identities": {} },
   "quarantine": []
@@ -122,6 +139,7 @@ v1 reads plain JSON, so the gate needs no parser of its own. YAML may come later
 - Globs: `**` spans directories, `*` and `?` stay inside one segment, and a pattern with no `/` matches the file name at any depth.
 - `quarantine`: test files left out of per-file proof runs because they are known to be flaky.
 - `paths.testSupport`: files under a `paths.tests` glob that are not tests themselves (helpers, fixtures, snapshots). They still make a change a feature or bugfix, but are never run as a new test that must fail on base. A file named like a test (`*.test.*`, `*.spec.*`) is always a test, even in such a directory.
+- `paths.testConfig`: runner configs and setup files, which decide what a test run means without being tests: one line in a setup file can disarm every assertion. An agent PR that adds, edits, renames or deletes one is the `testConfigEdited` tamper rule: `HUMAN`, no retry. Matching ignores case. The gate also protects the files the base branch's setup loads, whatever they are called (`src/testsetup.mjs`): files that `testCommand`, `testFileCommand` or the `package.json` scripts behind them run or load (`node --import ./setup.mjs --test`, `node scripts/run-tests.mjs`), and files a runner config names under keys like `setupFiles`, `globalSetup`, `testEnvironment` or `require`, or imports by relative path. It follows arguments passed on to a script (`npm test -- --import ./setup.mjs`) and the command inside `sh -c '...'`, reads a config the command names (`vitest --config cfg/unit.ts`), and resolves symlinks, so the file git actually holds is protected too. It reads one hop: what a setup file itself imports is not followed, so list such a file here or in `paths.humanOnly`. Setting the key replaces the default list of globs only; the files the gate finds by itself stay protected.
 - `paths.agentInstructions`: files coding agents read as instructions on every run (`AGENTS.md`, `CLAUDE.md`, `.cursor/**`, ...). An agent PR that adds, edits, renames or deletes one is the `agentInstructionsEdited` tamper rule: `HUMAN`, no retry. They would otherwise match `paths.docs` and could auto-merge as docs, steering every later agent run. Matching ignores case, because macOS and Windows load `claude.md` as `CLAUDE.md`. A file an instruction file imports with `@path` (`@docs/style.md`, resolved against the importing file's directory) is protected the same way: the gate reads the imports from the base branch's instruction files and follows them up to five hops deep, through any text file. An import token is read as Claude Code reads it (any run of non-space characters, `\ ` for a space). Symlinks are resolved in every path component, so a symlinked instruction file, or an import through a symlinked directory, protects the file git actually holds (and every file under a directory target). Imports are only read from the base, so an import the PR adds is judged by the instruction-file edit that adds it. Extend the list in the base branch's config for other agents.
 - `limits.ciWaitSec`: how long `check` and `apply` wait for CI that is still pending (other workflows), re-reading it every 30 seconds; `0` turns the wait off. CI still pending after the wait is HUMAN, never RETRY.
 

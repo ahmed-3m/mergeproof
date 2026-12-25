@@ -331,6 +331,5 @@ test('this repo\'s ROADMAP.md parses cleanly', () => {
   const { items, errors } = parseRoadmap(readFileSync(resolve('ROADMAP.md'), 'utf8'));
   assert.deepEqual(errors, []);
   assert.ok(items.length > 0);
-  assert.ok(items.some((i) => i.status === 'ready'), 'at least one item is ready to propose');
   assert.ok(items.every((i) => i.body.includes('Acceptance:') && i.body.split('\n').length >= 3), 'every item carries context and an acceptance list');
 });

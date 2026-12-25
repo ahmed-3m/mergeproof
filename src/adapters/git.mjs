@@ -84,6 +84,48 @@ export function showFile(repoRoot, sha, path) {
   return res.code === 0 ? res.stdout : null;
 }
 
+// Git counts no lines for anything it takes for binary, and one NUL byte makes
+// it take a source file for binary. So only these may have no line count, and
+// only when their content cannot be JavaScript either: `require('./x.png')` runs
+// whatever text is in there.
+export const BINARY_ASSET = /\.(?:png|jpe?g|gif|webp|avif|hei[cf]|jxl|ico|bmp|tiff?|psd|pdf|woff2?|ttf|otf|eot|mp[34]|m4[av]|webm|mkv|avi|mov|ogg|opus|wav|flac|aac|zip|gz|tgz|tar|bz2|xz|zst|7z|rar)$/i;
+
+// Whether this cannot be a JavaScript program: a control character, or bytes
+// that are not UTF-8 text, with nothing before it that could open the comment,
+// string or regex it would have to sit in. Real image, font, media and archive
+// headers look like that; `// \0` and `GIF89a/*\0*\/=1` do not.
+const NOT_CODE = /^(?:[^'"`/<>#\0-\x08\x0e-\x1f\x7f\ufffd]*[\0-\x08\x0e-\x1f\x7f\ufffd]|%PDF)/;
+
+/** Is this the error of a git command that wrote more than the gate reads? */
+export const isTooLarge = (err) => err?.code === 'ENOBUFS';
+
+// The start of a file is enough for NOT_CODE, and an asset can be larger than
+// anything the gate reads whole. A character cut in half at the end is dropped:
+// it would look like bytes that are not text.
+function cannotBeCode(repoRoot, sha, path) {
+  const res = runProcess('git', [...SAFE_CONFIG, 'show', `${sha}:${path}`], { cwd: repoRoot, maxBuffer: 64 * 1024, truncate: true });
+  return NOT_CODE.test(res.truncated ? res.stdout.replace(/\ufffd+$/, '') : res.stdout);
+}
+
+// [added, deleted] of a file git takes for binary. When its diff is too large
+// to read, every line counts as changed: more than the truth, never less.
+function binaryLines(repoRoot, base, head, { path, oldPath, status }) {
+  try {
+    return countLines(diff(repoRoot, base, head, oldPath ? [oldPath, path] : [path]));
+  } catch (err) {
+    if (!isTooLarge(err)) throw err;
+    return [status === 'D' ? 0 : lineCount(repoRoot, head, path), status === 'A' ? 0 : lineCount(repoRoot, base, oldPath ?? path)];
+  }
+}
+
+function lineCount(repoRoot, sha, path) {
+  const res = git(repoRoot, ['grep', '--text', '--count', '-h', '--no-color', '--full-name', '-F', '-e', '', sha, '--', `:(literal)${path}`], { allowFail: true });
+  if (res.code === 1 && !res.stderr.trim()) return 0; // an empty file
+  const n = Number(res.stdout.trim() || NaN);
+  if (res.code !== 0 || !Number.isInteger(n)) throw new Error(`cannot count the lines of ${path}`);
+  return n;
+}
+
 /** [{ path, status: 'A'|'M'|'D'|'R', oldPath?, added, deleted }] between two commits. */
 export function changedFiles(repoRoot, base, head) {
   const files = new Map();
@@ -105,26 +147,50 @@ export function changedFiles(repoRoot, base, head) {
   for (let i = 0; i < num.length - 1; ) {
     const [added, deleted, inline] = num[i++].split('\t');
     let path = inline;
+    let oldPath = null;
     if (!inline) {
-      i++; // old path
+      oldPath = num[i++];
       path = num[i++];
     }
     const f = files.get(path);
     if (f) {
-      f.added = added === '-' ? 0 : Number(added);
-      f.deleted = deleted === '-' ? 0 : Number(deleted);
+      if (added !== '-') [f.added, f.deleted] = [Number(added), Number(deleted)];
+      else if (!BINARY_ASSET.test(path) || (f.status !== 'D' && !cannotBeCode(repoRoot, head, path))) [f.added, f.deleted] = binaryLines(repoRoot, base, head, { path, oldPath, status: f.status });
     }
   }
   return [...files.values()];
+}
+
+// --numstat has no --text: for a file git takes for binary, add up the hunk headers.
+function countLines(patch) {
+  let added = 0;
+  let deleted = 0;
+  let left = 0; // body lines still due: one of them can look like a header
+  for (const line of patch.split('\n')) {
+    if (left > 0) {
+      if (/^[+-]/.test(line)) left--;
+      continue;
+    }
+    const m = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/.exec(line);
+    if (!m) continue;
+    deleted += Number(m[1] ?? 1);
+    added += Number(m[2] ?? 1);
+    left = Number(m[1] ?? 1) + Number(m[2] ?? 1);
+  }
+  return [added, deleted];
 }
 
 export function changedPaths(repoRoot, base, head) {
   return changedFiles(repoRoot, base, head).map((f) => f.path);
 }
 
-/** Unified diff with no context, limited to `paths` when given. */
+/**
+ * Unified diff with no context, limited to `paths` when given. `--text`: a NUL
+ * byte must not hide a file's lines. Without the flag, a user's
+ * diff.interHunkContext puts unchanged lines into the hunks the parsers count.
+ */
 export function diff(repoRoot, base, head, paths = []) {
-  return git(repoRoot, ['diff', '-U0', '--no-color', '--no-ext-diff', base, head, '--', ...paths]).stdout;
+  return git(repoRoot, ['diff', '-U0', '--inter-hunk-context=0', '-M', '--text', '--no-color', '--no-ext-diff', base, head, '--', ...paths]).stdout;
 }
 
 /** { path: addedLines[] } for the given paths. */
@@ -132,12 +198,20 @@ export function addedLines(repoRoot, base, head, paths) {
   const result = {};
   if (paths.length === 0) return result;
   let current = null;
+  let left = 0; // added lines still due in this hunk
   for (const line of diff(repoRoot, base, head, paths).split('\n')) {
-    if (line.startsWith('+++ ')) {
+    // Headers are only headers outside a hunk: an added line that reads
+    // "++ /dev/null" shows up as "+++ /dev/null", and taking it for a header
+    // would hide every line after it from the tamper rules.
+    if (left > 0) {
+      if (!line.startsWith('+')) continue;
+      left--;
+      if (current) result[current].push(line.slice(1));
+    } else if (line.startsWith('@@ ')) {
+      left = Number(/^@@ -\S+ \+\d+(?:,(\d+))? @@/.exec(line)?.[1] ?? 1);
+    } else if (line.startsWith('+++ ')) {
       current = line === '+++ /dev/null' ? null : line.slice(6);
       if (current) result[current] = [];
-    } else if (current && line.startsWith('+')) {
-      result[current].push(line.slice(1));
     }
   }
   return result;

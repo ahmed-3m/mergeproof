@@ -406,17 +406,6 @@ function detectTestFileCommand(testCommand, pkg) {
   };
 }
 
-/** Default test globs kept as they are; a stray __tests__/ or spec/ dir is added when nothing matches. */
-function detectTestPaths(root, files) {
-  const paths = [...defaultConfig().paths.tests]; // never drop the defaults
-  const any = files.some((f) => matchesAny(f, paths));
-  if (!any) {
-    if (existsSync(join(root, '__tests__'))) paths.push('__tests__/**');
-    if (existsSync(join(root, 'spec'))) paths.push('spec/**');
-  }
-  return paths;
-}
-
 // A small line-based reader instead of a YAML library (zero dependencies).
 
 /** Top-level `name:`, quoted or not; GitHub falls back to the file path, so we do too. */
@@ -550,7 +539,6 @@ export function detect(root, deps = defaultDeps) {
   if (runner === 'pytest' || /(?:^|\s)(?:python3?\s+-m\s+)?pytest(?:\s|$)/.test(testFileCommand)) {
     notes.push('the agent container image is Node-only: set the MERGEPROOF_AGENT_IMAGE variable to a digest-pinned image with Python and your test dependencies, or the agent\u2019s local preflight cannot run pytest');
   }
-  const testPaths = detectTestPaths(root, files);
   const ciWorkflow = detectCiWorkflow(root, o.ciWorkflow);
   assertScalarValue(ciWorkflow, 'the CI workflow name');
 
@@ -566,7 +554,6 @@ export function detect(root, deps = defaultDeps) {
     installCommand,
     testCommand,
     testFileCommand,
-    testPaths,
     ciWorkflow,
     notes,
   };
@@ -577,7 +564,6 @@ function configText(detected) {
   const out = { mode: 'shadow' }; // constraint 7: new installs are safe by default
   if (detected.testCommand !== defaults.testCommand) out.testCommand = detected.testCommand;
   if (detected.testFileCommand !== defaults.testFileCommand) out.testFileCommand = detected.testFileCommand;
-  if (JSON.stringify(detected.testPaths) !== JSON.stringify(defaults.paths.tests)) out.paths = { tests: detected.testPaths };
   out.agents = { logins: [detected.botLogin] };
   return `${JSON.stringify(out, null, 2)}\n`;
 }
