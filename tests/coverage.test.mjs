@@ -435,7 +435,7 @@ test('measureAddedLines: a link in place of a source file, dangling or not, is n
   }
 });
 
-test('measureAddedLines: TypeScript lines that Node erases are not run by loading the file', { skip: typeof nodeModule.stripTypeScriptTypes !== 'function' && 'this Node cannot run TypeScript' }, () => {
+test('measureAddedLines: TypeScript lines that Node erases are not run by loading the file', { skip: typeof nodeModule.stripTypeScriptTypes !== 'function' && 'this Node cannot run TypeScript' }, async () => {
   const root = mkdtempSync(join(tmpdir(), 'mergeproof-erased-'));
   const measure = (text) => {
     writeFileSync(join(root, 'm.mts'), text);
@@ -453,6 +453,7 @@ test('measureAddedLines: TypeScript lines that Node erases are not run by loadin
     const onWarning = (w) => warnings.push(w.message);
     process.on('warning', onWarning);
     const dead = measure(`${types}${ran}export const dead = () => 1;\n`);
+    await new Promise((done) => setImmediate(done)); // warnings are emitted on a later tick
     process.off('warning', onWarning);
     assert.deepEqual([dead.total, dead.covered, dead.measured], [5, 4, true]);
     assert.deepEqual(measure(`${types}${ran}`).ratio, 1);

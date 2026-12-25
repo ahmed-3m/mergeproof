@@ -237,3 +237,27 @@ test('an added line that looks like a diff header does not hide the lines after 
     repo.cleanup();
   }
 });
+
+test('inspect reads a runner config the test command names, whatever it is called', () => {
+  const repo = createRepo({
+    ...BASE_FILES,
+    'package.json': JSON.stringify({ scripts: { test: 'vitest run --config cfg/unit.ts' } }),
+    'cfg/unit.ts': "export default { test: { setupFiles: ['./arm.ts'] } };\n",
+    'cfg/arm.ts': '// arms the assertions\n',
+    'cfg/other.ts': '// not loaded\n',
+  });
+  try {
+    const baseSha = repo.git(['rev-parse', 'HEAD']);
+    const config = parseConfig(JSON.stringify({ testCommand: 'npm test', testFileCommand: 'npx vitest run' }));
+    const edit = (path) => {
+      repo.git(['checkout', '--quiet', '-B', 'agent/x', baseSha]);
+      repo.write({ [path]: '// edited\n' });
+      return inspect({ root: repo.dir, baseSha, headSha: repo.commit('refactor: x'), config, claims: {} }).tamperNotes.map((n) => n.text);
+    };
+    assert.deepEqual(edit('cfg/arm.ts'), ['edits test setup cfg/arm.ts, which cfg/unit.ts loads']);
+    assert.equal(edit('cfg/unit.ts').length, 1);
+    assert.deepEqual(edit('cfg/other.ts'), []);
+  } finally {
+    repo.cleanup();
+  }
+});
