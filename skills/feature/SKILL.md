@@ -1,6 +1,6 @@
 ---
 name: mergeproof-feature
-version: 4
+version: 5
 description: Use when you are the coding agent dispatched on a feature or enhancement issue in a repo gated by mergeproof and must land it as a pull request the gate can prove.
 ---
 
@@ -38,7 +38,8 @@ path, and an agent pull request that touches it is `HUMAN`, no retry.
    `.mergeproof.json`), named after the feature and following the repo's
    existing test naming — never an existing file.
 2. Turn every acceptance criterion into a test. A criterion with no test is
-   not implemented.
+   not implemented, and a test file with no real assertion is a `RETRY`
+   (put shared helpers in a `helpers/` or `fixtures/` folder).
 3. Run just this file (the repo's `testFileCommand` from `.mergeproof.json`)
    on the untouched code. It must fail for the right reason: the feature does
    not exist yet — not a typo, a missing import, or an invented timeout. If
@@ -53,6 +54,9 @@ path, and an agent pull request that touches it is `HUMAN`, no retry.
 
 - Never edit, rename, move or delete an existing test file. New test files
   only, always.
+- Never add, edit, rename or delete a test runner config or setup file
+  (`vitest.config.*`, `jest.setup.*`, `conftest.py`, …) or a script the test
+  command runs. If the change needs one, stop (step 9).
 - Never add skip or focus markers in any file you touch: `.skip`, `.only`,
   `.todo`, `xit`, `fit`, `@pytest.mark.skip`, and the like. Not even
   temporarily while debugging.

@@ -1,6 +1,6 @@
 # Releasing
 
-A release is a semver tag on `main`. [`.github/workflows/release.yml`](../.github/workflows/release.yml) runs on the tag push: it runs `npm test`, publishes `@ahmed-3m/mergeproof` to npm, moves the `v1` action tag to the release, and creates the GitHub Release from the tag's CHANGELOG section.
+A release is a semver tag on `main`. [`.github/workflows/release.yml`](../.github/workflows/release.yml) runs on the tag push: it checks that the tag matches the version in the tree (`scripts/check-release.mjs`), runs `npm test`, publishes `@ahmed-3m/mergeproof` to npm, moves the `v1` action tag to the release, and creates the GitHub Release from the tag's CHANGELOG section.
 
 ## Before the first npm publish
 
@@ -11,9 +11,11 @@ A release is a semver tag on `main`. [`.github/workflows/release.yml`](../.githu
 
 1. On a branch, bump the version in `package.json` and `src/version.mjs` (`tests/structure.test.mjs` checks they match), and rename `## [Unreleased]` in `CHANGELOG.md` to `## [x.y.z] - YYYY-MM-DD` above a new, empty `## [Unreleased]`.
 2. Merge that PR once CI passes (the `package-smoke` job installs the packed tarball and runs the bin).
-3. Tag the merge commit and push the tag. That push publishes:
+3. Tag the merge commit and push the tag. Fetch first, and check the tree before you tag it: `v1.1.0` was tagged on a commit that still said 1.0.0, so 1.1.0 never reached npm. The workflow now refuses such a tag before it publishes anything. The push publishes:
 
    ```bash
+   git fetch origin
+   git show origin/main:package.json   # must say "version": "X.Y.Z"
    git tag -a vX.Y.Z -m "vX.Y.Z" origin/main
    git push origin vX.Y.Z
    ```

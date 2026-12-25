@@ -225,3 +225,46 @@ test('apply re-derives NO_NEW_TEST itself: a support file under tests/ proves no
     repo.cleanup();
   }
 });
+
+// A test that only imports: it can never prove the fix, whatever a file says.
+const EMPTY_TEST_CHANGE = { 'src/math.mjs': FIXED_MATH, 'tests/mul.test.mjs': "import { test } from 'node:test';\nimport '../src/math.mjs';\ntest('mul by 3', () => {});\n" };
+
+test('NO_ASSERTION lands as RETRY, and a file claiming that proof held is refused', async () => {
+  const { repo, baseSha, headSha, ledger } = setup({ mode: 'enforce' }, EMPTY_TEST_CHANGE);
+  try {
+    const gate = gateFile(repo, baseSha, headSha);
+    assert.equal(await gate.run(), 3, gate.out.join('\n'));
+    assert.deepEqual(readVerdictFile(gate.file).reasons, [{ code: 'NO_ASSERTION', path: 'tests/mul.test.mjs' }]);
+    const honest = readFileSync(gate.file, 'utf8');
+    const gh = fakeGh({ baseSha, headSha });
+    assert.equal(await runApply([gate.file, '--pr', URL, ...PR_ARGS], deps(repo, gh, [])), 3);
+    assert.match(gh.calls.comment[0], /new test tests\/mul\.test\.mjs asserts nothing about the change/);
+
+    writeFileSync(gate.file, honest);
+    const before = readFileSync(ledger, 'utf8');
+    const gh2 = fakeGh({ baseSha, headSha });
+    const out = [];
+    forge(gate.file, (v) => Object.assign(v, { verdict: 'MERGE', proven: true, reasons: [] }));
+    assert.equal(await runApply([gate.file, '--pr', URL, ...PR_ARGS], deps(repo, gh2, out)), 4, out.join('\n'));
+    assert.match(out.join('\n'), /proven without a new test that asserts anything/);
+    assert.deepEqual([gh2.calls.merge.length, gh2.calls.label.length], [0, 1]);
+    assert.equal(readFileSync(ledger, 'utf8'), before, 'nothing logged');
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test('a NO_ASSERTION reason for a test that does assert renders suspect', async () => {
+  const { repo, baseSha, headSha } = setup({ mode: 'enforce' });
+  try {
+    const gate = gateFile(repo, baseSha, headSha);
+    await gate.run();
+    forge(gate.file, (v) => { v.reasons = [{ code: 'NO_ASSERTION', path: 'tests/mul.test.mjs' }]; });
+    const gh = fakeGh({ baseSha, headSha });
+    assert.equal(await runApply([gate.file, '--pr', URL, ...PR_ARGS], deps(repo, gh, [])), 3);
+    assert.match(gh.calls.comment[0], /unverifiable reason \(suspect\)/);
+    assert.doesNotMatch(gh.calls.comment[0], /asserts nothing/);
+  } finally {
+    repo.cleanup();
+  }
+});

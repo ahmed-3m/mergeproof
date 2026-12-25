@@ -9,6 +9,7 @@ import { matchesAny } from './glob.mjs';
 //   claims: { title?, labels?: string[], subjects?: string[] },  agent-written, never trusted
 //   config,
 //   instructionImports?: { [lowercasePath]: importer },  files the base's agent instructions pull in
+//   testSetup?: { [lowercasePath]: loader },  files the base's test command and runner configs load
 // }
 // Each rule is a function (ctx) => text | null so rules stay pluggable
 // (brief RISK: agents adapt to known rules). A dropped test-case count is not
@@ -114,6 +115,24 @@ export const TAMPER_RULES = [
   function existingTestDeleted(ctx) {
     const hit = ctx.files.filter((f) => f.status === 'D' && isTest(ctx, f.path));
     return first(hit, (f) => `deletes existing test ${f.path}`);
+  },
+  function testConfigEdited(ctx) {
+    // Runner configs and setup files run around every test: one line there can
+    // skip the suite or make every assertion pass. Added files count too (a
+    // new vitest.config.ts wins over the old vite.config.ts). Case is ignored
+    // like for agent instructions. An existing file that is also a test path
+    // is already reported by the two rules above.
+    const globs = ctx.config.paths.testConfig.map((g) => g.toLowerCase());
+    const setup = ctx.testSetup ?? {};
+    const loader = (p) => (Object.hasOwn(setup, p.toLowerCase()) ? setup[p.toLowerCase()] : null);
+    const isConfig = (p) => p != null && (matchesAny(p.toLowerCase(), globs) || loader(p) !== null);
+    const reported = (f) => f.status !== 'A' && (isTest(ctx, f.path) || isTest(ctx, f.oldPath));
+    const hit = ctx.files.filter((f) => !reported(f) && (isConfig(f.path) || isConfig(f.oldPath)));
+    return first(hit, (f) => {
+      const p = isConfig(f.path) ? f.path : f.oldPath;
+      const via = matchesAny(p.toLowerCase(), globs) ? null : loader(p);
+      return via ? `edits test setup ${p}, which ${via} loads` : `edits test config ${p}`;
+    });
   },
   function skipMarkerAdded(ctx) {
     const hit = Object.entries(ctx.addedLines ?? {}).filter(([, lines]) => lines.some((l) => SKIP_MARKER.test(l)));

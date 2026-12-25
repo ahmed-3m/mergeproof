@@ -5,7 +5,7 @@ import { CONFIG_FILE, parseConfig } from '../config.mjs';
 import { notAnAgentPr, identityFor } from '../agents.mjs';
 import { inspect } from '../inspect.mjs';
 import { decide } from '../decide.mjs';
-import { newTestFiles } from '../prove.mjs';
+import { newTestFiles, unassertedTests } from '../prove.mjs';
 import { REASON_CODES, REASON_PARAMS, renderReason } from '../reasons.mjs';
 import { DEFAULT_LEDGER, readLedger, trustFor, verifyLedger } from '../ledger.mjs';
 import { appendEvent } from '../events.mjs';
@@ -30,7 +30,7 @@ const SUSPECT_NOTE = 'gate reported an unverifiable reason (suspect)';
 // with exactly the parameters it takes, a path among the re-derived added
 // test files, and run counts/percentages that fit the config. Shape was
 // already checked by readVerdictFile; this is the semantics.
-function verifiableReason(r, { newTests, config }) {
+function verifiableReason(r, { newTests, unasserted, config }) {
   if (typeof r !== 'object' || !REASON_CODES.includes(r.code)) return false;
   if (r.code === 'SUITE_RED_ON_BASE' || r.code === 'REFACTOR_CHANGES_TESTS') return false;
   const params = REASON_PARAMS[r.code] ?? [];
@@ -38,6 +38,7 @@ function verifiableReason(r, { newTests, config }) {
   if (keys.some((k) => !params.includes(k))) return false;
   for (const p of params) if (r[p] === undefined) return false;
   if (params.includes('path') && !newTests.includes(r.path)) return false;
+  if (r.code === 'NO_ASSERTION' && !unasserted.includes(r.path)) return false;
   if (r.code === 'FLAKY_ON_BASE' && !(Number.isInteger(r.n) && r.n > 0 && r.n < r.m && r.m === config.proof.baseFailRuns)) return false;
   if (r.code === 'FLAKY_ON_HEAD' && !(Number.isInteger(r.n) && r.n > 0 && r.n < r.m && r.m === config.proof.headPassRuns)) return false;
   if (r.code === 'DIFF_UNCOVERED') {
@@ -54,7 +55,7 @@ function verifiableReason(r, { newTests, config }) {
 // re-check renders "suspect" and changes nothing else, and none of this ever
 // reaches decide(): the proof stays weak either way, so the verdict stays
 // RETRY. A @1 file (no reasons) falls back to the generic weak note.
-function weakProofNotes({ reasons, kind, files, config, ci }) {
+function weakProofNotes({ reasons, kind, files, addedLines, config, ci }) {
   const notes = [];
   // The reason codes this job re-derived or validated (MP-107's event log):
   // codes only, and only ones that held up against the re-derived world — a
@@ -65,6 +66,7 @@ function weakProofNotes({ reasons, kind, files, config, ci }) {
   };
   const suspect = () => fail(SUSPECT_NOTE);
   const newTests = newTestFiles(files, config);
+  const unasserted = unassertedTests(newTests, addedLines);
   const noNewTest = (kind === 'feature' || kind === 'bugfix') && newTests.length === 0;
   if (noNewTest) {
     fail(renderReason({ code: 'NO_NEW_TEST' }));
@@ -75,7 +77,7 @@ function weakProofNotes({ reasons, kind, files, config, ci }) {
     codes.push('CI_RED');
   }
   for (const r of reasons) {
-    if (!verifiableReason(r, { newTests, config })) {
+    if (!verifiableReason(r, { newTests, unasserted, config })) {
       suspect();
       continue;
     }
@@ -202,7 +204,7 @@ export async function runApply(argv, deps = defaultDeps) {
   const baseSha = deps.git.mergeBase(root, baseTip, verdict.headSha);
   const claims = { title: pr.title, labels: pr.labels, subjects: pr.subjects };
   const issueLabels = issue ? deps.gh.issueLabels(prUrl, [issue]) : [];
-  const { kind, files, tamperNotes, holdNotes } = inspect({ root, baseSha, headSha: verdict.headSha, config, claims, issueLabels }, deps);
+  const { kind, files, addedLines, tamperNotes, holdNotes } = inspect({ root, baseSha, headSha: verdict.headSha, config, claims, issueLabels }, deps);
 
   // A tamper note forces HUMAN with no proof, in the gate as here. A file that
   // says so agrees and lands normally (comment + label, nothing logged); one
@@ -218,6 +220,14 @@ export async function runApply(argv, deps = defaultDeps) {
   // internally consistent: MERGE requires a proof that held, RETRY means the
   // proof did not hold but was fixable.
   if (!verdict.proven && verdict.verdict === 'MERGE') return suspect('verdict file disagrees with the re-check (MERGE with proven false)');
+  // Two facts of a proof need no test run, so a file that claims one held
+  // against them was not written by this gate.
+  if (verdict.proven && (kind === 'feature' || kind === 'bugfix')) {
+    const newTests = newTestFiles(files, config);
+    if (newTests.length === 0 || unassertedTests(newTests, addedLines).length > 0) {
+      return suspect('verdict file disagrees with the re-check (proven without a new test that asserts anything)');
+    }
+  }
   if (verdict.proven && verdict.verdict === 'RETRY') return suspect('verdict file disagrees with the re-check (RETRY with proven true)');
 
   let proof;
@@ -232,6 +242,7 @@ export async function runApply(argv, deps = defaultDeps) {
             reasons: verdict.reasons ?? [],
             kind,
             files,
+            addedLines,
             config,
             ci: deps.gh.getChecksStatus(prUrl, verdict.headSha),
           })

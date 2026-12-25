@@ -15,7 +15,17 @@ export function defaultConfig() {
     testCommand: 'npm test', // full suite; split on whitespace, no shell quoting
     testFileCommand: 'node --test', // runs one test file, appended as the last argument
     paths: {
-      tests: ['test/**', 'tests/**', '**/*.test.*', '**/*.spec.*', '**/*_test.go', '**/test_*.py', '**/*_test.py'],
+      // spec/ only at the root: a nested spec/ is as often source (an OpenAPI spec) as tests.
+      tests: ['**/test/**', '**/tests/**', '**/__tests__/**', 'spec/**', '**/*.test.*', '**/*.spec.*', '**/*.cy.*', '**/*_test.go', '**/test_*.py', '**/*_test.py', '**/*_spec.rb'],
+      // Files that decide what a test run means without being tests: runner
+      // configs and setup files. One edit can disarm every assertion, so any
+      // change, added files included, goes to a human. The files the base's
+      // test command and runner configs load are protected on top of these.
+      testConfig: [
+        'vitest.config.*', 'vitest.workspace.*', 'vitest.setup.*', 'vitest-setup.*', 'vite.config.*', 'jest.config.*', 'jest.setup.*', 'jest-setup.*', 'jest.preset.*',
+        'karma.conf.*', '.mocharc*', 'ava.config.*', 'playwright.config.*', 'cypress.config.*', 'setupTests.*', 'setup-tests.*', 'test-setup.*', 'test.setup.*',
+        'conftest.py', 'pytest.ini', '.pytest.ini', 'tox.ini', 'noxfile.py', '.coveragerc', '.rspec', 'phpunit.xml*',
+      ],
       // Files under a tests glob that are not tests themselves: never proven on their own.
       testSupport: ['**/fixtures/**', '**/__fixtures__/**', '**/__snapshots__/**', '**/__mocks__/**', '**/helpers/**', '**/*.snap', '**/*.json', '**/conftest.py', '**/__init__.py', '**/testdata/**'],
       docs: ['docs/**', '**/*.md'],

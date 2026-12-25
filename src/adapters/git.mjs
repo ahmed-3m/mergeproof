@@ -132,12 +132,20 @@ export function addedLines(repoRoot, base, head, paths) {
   const result = {};
   if (paths.length === 0) return result;
   let current = null;
+  let left = 0; // added lines still due in this hunk
   for (const line of diff(repoRoot, base, head, paths).split('\n')) {
-    if (line.startsWith('+++ ')) {
+    // Headers are only headers outside a hunk: an added line that reads
+    // "++ /dev/null" shows up as "+++ /dev/null", and taking it for a header
+    // would hide every line after it from the tamper rules.
+    if (left > 0) {
+      if (!line.startsWith('+')) continue;
+      left--;
+      if (current) result[current].push(line.slice(1));
+    } else if (line.startsWith('@@ ')) {
+      left = Number(/^@@ -\S+ \+\d+(?:,(\d+))? @@/.exec(line)?.[1] ?? 1);
+    } else if (line.startsWith('+++ ')) {
       current = line === '+++ /dev/null' ? null : line.slice(6);
       if (current) result[current] = [];
-    } else if (current && line.startsWith('+')) {
-      result[current].push(line.slice(1));
     }
   }
   return result;

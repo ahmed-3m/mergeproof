@@ -34,6 +34,8 @@
       "src/tamper.mjs",
       "src/decide.mjs",
       "src/prove.mjs",
+      "src/assertions.mjs",
+      "src/testsetup.mjs",
       "src/ledger.mjs",
       "src/verdictfile.mjs",
       "src/commands/apply.mjs",

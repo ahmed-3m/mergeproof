@@ -7,6 +7,7 @@
 
 export const REASON_CODES = Object.freeze([
   'NO_NEW_TEST',
+  'NO_ASSERTION',
   'NEW_TEST_PASSES_ON_BASE',
   'FLAKY_ON_BASE',
   'FAILS_ON_HEAD',
@@ -25,6 +26,7 @@ export const REASON_PARAMS = Object.freeze(
   Object.fromEntries(
     Object.entries({
       NO_NEW_TEST: [],
+      NO_ASSERTION: ['path'],
       NEW_TEST_PASSES_ON_BASE: ['path'],
       FLAKY_ON_BASE: ['path', 'n', 'm'],
       FAILS_ON_HEAD: ['path'],
@@ -48,6 +50,7 @@ const CHECKS = Object.freeze({ path: isPath, n: isCount, m: isCount, pct: isPct,
 // gate's wording frozen; this table is now its only source).
 const TEXTS = Object.freeze({
   NO_NEW_TEST: () => 'no new test file to prove the change',
+  NO_ASSERTION: ({ path }) => `new test ${path} asserts nothing about the change`,
   NEW_TEST_PASSES_ON_BASE: ({ path }) => `new test ${path} passes on base, so it proves nothing`,
   FLAKY_ON_BASE: ({ path, n, m }) => `new test ${path} is flaky on base (failed ${n}/${m})`,
   FAILS_ON_HEAD: ({ path }) => `new test ${path} fails on head`,

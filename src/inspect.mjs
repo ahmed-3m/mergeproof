@@ -2,6 +2,7 @@ import { posix } from 'node:path';
 import { classifyKind } from './classify.mjs';
 import { detectTampering, instructionImports, SAFE_PATH } from './tamper.mjs';
 import { matchesAny } from './glob.mjs';
+import { testSetupFiles } from './testsetup.mjs';
 import * as git from './adapters/git.mjs';
 
 export const defaultDeps = { git };
@@ -24,10 +25,9 @@ const inRepo = (p) => Boolean(p) && p !== '.' && p !== '..' && !p.startsWith('..
  * already tamper. Each hop greps the exact files it reached, whatever their
  * extension.
  */
-function importedInstructions(root, baseSha, config, deps) {
+function importedInstructions(root, baseSha, config, deps, tree) {
   const globs = config.paths.agentInstructions.map((g) => g.toLowerCase());
   const isInstruction = (p) => matchesAny(p.toLowerCase(), globs);
-  const tree = deps.git.listFiles(root, baseSha);
   const real = new Map(tree.map((f) => [f.path.toLowerCase(), f]));
   const targets = new Map();
   const linkTarget = (link) => {
@@ -88,6 +88,21 @@ function importedInstructions(root, baseSha, config, deps) {
 }
 
 /**
+ * { [lowercasePath]: loader } for every file the base branch's test command,
+ * package.json scripts and runner configs load. Read from the base like the
+ * instruction imports: a PR that points a config somewhere else edits that
+ * config, which is already tamper.
+ */
+function testSetup(root, baseSha, config, deps, tree) {
+  const globs = config.paths.testConfig.map((g) => g.toLowerCase());
+  const paths = tree.map((f) => f.path);
+  const read = paths.filter((p) => !/(^|\/)node_modules\//.test(p) && (posix.basename(p) === 'package.json' || matchesAny(p.toLowerCase(), globs)));
+  const texts = {};
+  for (const { path, line } of deps.git.grep(root, baseSha, '.', read)) texts[path] = `${texts[path] ?? ''}${line}\n`;
+  return testSetupFiles({ paths, texts, testCommand: config.testCommand, testFileCommand: config.testFileCommand });
+}
+
+/**
  * Paths → kind + tamper notes, using git only. This is the part of the gate
  * that both `check` and `apply` run, factored out so the two cannot drift:
  * `apply` re-derives it in the write job, where no PR code ever runs, instead
@@ -107,8 +122,9 @@ export function inspect({ root, baseSha, headSha, config, claims, issueLabels = 
     .filter((f) => f.status !== 'D' && matchesAny(f.path, config.paths.tests) && SAFE_PATH.test(f.path))
     .map((f) => f.path);
   const addedLines = deps.git.addedLines(root, baseSha, headSha, testFiles);
-  const instructionImports = importedInstructions(root, baseSha, config, deps);
-  const tamperNotes = detectTampering({ kind, files, addedLines, claims, config, instructionImports });
+  const tree = deps.git.listFiles(root, baseSha);
+  const instructionImports = importedInstructions(root, baseSha, config, deps, tree);
+  const tamperNotes = detectTampering({ kind, files, addedLines, claims, config, instructionImports, testSetup: testSetup(root, baseSha, config, deps, tree) });
   const humanOnly = config.paths?.humanOnly ?? [];
   const holdPath = touchedPaths.find((p) => matchesAny(p, humanOnly));
   const holdNotes = holdPath ? [{ ok: false, text: `touches a human-only path: ${holdPath}` }] : [];

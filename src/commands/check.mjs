@@ -63,7 +63,7 @@ function fingerprint(paths) {
  * OS user, and everything it still runs is killed before the proof is read.
  */
 export function evaluate({ root, baseSha, headSha, config, configSha = null, claims, ci, issueLabels = [], agent, model, ledger, ledgerPath = null, testUser = null }, deps = defaultDeps) {
-  const { kind, files, testFiles, tamperNotes, holdNotes } = inspect({ root, baseSha, headSha, config, claims, issueLabels }, deps);
+  const { kind, files, testFiles, addedLines, tamperNotes, holdNotes } = inspect({ root, baseSha, headSha, config, claims, issueLabels }, deps);
   if (tamperNotes.length > 0) return { kind, files, tamperNotes, holdNotes, proof: null, verdict: decide({ kind, tamperNotes }) };
 
   const newTests = files.filter((f) => f.status === 'A' && testFiles.includes(f.path)).map((f) => f.path);
@@ -120,7 +120,7 @@ export function evaluate({ root, baseSha, headSha, config, configSha = null, cla
   let proof;
   let tampered = false;
   try {
-    proof = proveChange(kind, { files, config, ci, runBase: runner('base'), runHead: runner('head') });
+    proof = proveChange(kind, { files, addedLines, config, ci, runBase: runner('base'), runHead: runner('head') });
   } finally {
     // Nothing the tests started may outlive the proof: kill it, then take the
     // worktrees back, before the fingerprint is compared.

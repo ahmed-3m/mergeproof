@@ -1,10 +1,11 @@
+import { assertsNothing } from './assertions.mjs';
 import { bucketPaths } from './classify.mjs';
 import { matchesAny } from './glob.mjs';
 import { renderReason } from './reasons.mjs';
 
 // Proof required per kind (PROTOTYPE.md flow 2):
 //   feature, bugfix  new test files fail on base (baseFailRuns/baseFailRuns, new tests only)
-//                    and pass on head (headPassRuns/headPassRuns), and the counted
+//                    and pass on head (headPassRuns/headPassRuns), each asserts something, and the counted
 //                    test cases must not drop (testCountDropped)
 //   refactor         zero test-file changes; full suite green on base and head,
 //                    and the counted test cases must not drop (testCountDropped)
@@ -21,6 +22,7 @@ import { renderReason } from './reasons.mjs';
 //
 // ctx: {
 //   files: [{ path, status }], config,
+//   addedLines?: { [testPath]: string[] },  content of the added test files; without it the assertion scan is skipped
 //   ci: 'green' | 'red' | 'pending' | 'none' | null,
 //   runBase(files | null) => { passed: string[], failed: string[], count?: number|null },  null = full suite
 //   runHead(files | null) => { passed: string[], failed: string[], count?: number|null, coverageRatio?: number },
@@ -122,10 +124,21 @@ export function newTestFiles(files, config) {
     .filter((p) => !matchesAny(p, config.quarantine) && !isSupport(p, config));
 }
 
+/** The new test files that assert nothing (shared with `apply`, like newTestFiles). */
+export function unassertedTests(newTests, addedLines) {
+  if (!addedLines) return [];
+  return newTests.filter((p) => assertsNothing(p, addedLines[p] ?? []));
+}
+
 function proveNewTests(ctx) {
   const { baseFailRuns, headPassRuns } = ctx.config.proof;
   const newTests = newTestFiles(ctx.files, ctx.config);
   if (newTests.length === 0) return [failReason({ code: 'NO_NEW_TEST' })];
+
+  // Checked before anything runs: a test with no assertion "fails on base"
+  // as soon as it imports the new module, so the runs below cannot tell.
+  const empty = unassertedTests(newTests, ctx.addedLines);
+  if (empty.length > 0) return empty.map((path) => failReason({ code: 'NO_ASSERTION', path }));
 
   const baseFails = Object.fromEntries(newTests.map((t) => [t, 0]));
   for (let i = 0; i < baseFailRuns; i++) {
@@ -199,7 +212,7 @@ export function proveChange(kind, ctx) {
     case 'bugfix': {
       const proof = proveNewTests(ctx);
       if (proof.some((n) => !n.ok)) {
-        const ranTests = proof.some((n) => n.reason?.code && n.reason.code !== 'NO_NEW_TEST');
+        const ranTests = proof.some((n) => n.reason?.code && !['NO_NEW_TEST', 'NO_ASSERTION'].includes(n.reason.code));
         return result(proof, { ranTests });
       }
       // The base suite is red here (the new tests fail on it); only its count matters.

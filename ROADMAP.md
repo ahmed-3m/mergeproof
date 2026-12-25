@@ -141,7 +141,7 @@ Acceptance:
 
 ### [MP-111] Per-file test command placeholders
 - kind: feature
-- status: ready
+- status: done
 
 `testFileCommand` only knows how to append a file path. `src/adapters/runner.mjs` gains placeholders substituted per argv element — `{file}` (today's append behaviour), `{dir}`, `{stem}`, `{goTests}` — with every substituted value checked against SAFE_PATH; Go test names must match `^Test\w*$`.
 
@@ -266,7 +266,7 @@ Acceptance:
 
 ### [MP-122] sync records who closed an unmerged proven PR
 - kind: feature
-- status: later
+- status: done
 
 `settle` (`src/commands/sync.mjs`) turns an open outcome into `closed` when its PR was closed without merging, and the ledger keeps nothing else. A maintainer closing a proven PR is a judgment that the proof was not enough; an author closing their own PR is not. Record which one it was, as measurement only. `prState` also returns the PR author (`getPullRequest` already has it) and the login that closed the PR, read through the existing `gh.apiJson` from `repos/{repo}/issues/{n}/events?per_page=100` (the last `closed` event's `actor.login`). When an outcome turns `closed`, `settle` copies `closedBy` and `closedByAuthor` onto it. A maintainer who is also an agent login (their own `agent/` PRs) always reads as an author close, so the measure only says something about PRs a separate bot account opened.
 
@@ -279,7 +279,7 @@ Acceptance:
 
 ### [MP-123] retro shows maintainer rejections of proven PRs
 - kind: feature
-- status: later
+- status: done
 
 Trust counts merged outcomes only, so a proven PR a maintainer rejected never lowers a clean rate. Before changing that, show what it would do. `summarize` (`src/retro.mjs`) adds, per bucket, from the ledger: `rejected` (outcomes `closed` with `closedByAuthor === false`, MP-122), `decided` (`pending`, `clean` and `reverted` outcomes plus `rejected`) and `cleanRateWithRejections` (clean / (clean + reverted + rejected), null when that sum is 0). `formatRetro` prints them on one new line.
 
@@ -291,7 +291,7 @@ Acceptance:
 
 ### [MP-124] sync records the release that first shipped each merge
 - kind: feature
-- status: later
+- status: done
 
 An outcome turns `clean` after `trust.revertWindowDays` quiet days, whether or not anything exercised the change in that time. Measure the exposure: add `tagsContaining(repoRoot, sha)` to `src/adapters/git.mjs` (through `runProcess`, argv only), returning the tags that contain a commit, oldest first by creation date. When `settle` turns a `pending` outcome `clean`, it records `releasedIn` (the oldest such tag created on or before the settle time, or null) through a new optional `releaseOf(mergeCommit)` argument that `runSync` wires to the adapter.
 

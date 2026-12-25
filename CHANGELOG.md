@@ -4,6 +4,28 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [1.1.1] - 2026-12-25
+
+1.1.0 was tagged on a commit whose `package.json` still said 1.0.0, so it never reached npm. This release carries everything listed under 1.1.0 below, plus the fixes here.
+
+### Upgrading
+- The gate is stricter, so some agent PRs that merged before now get `HUMAN` or `RETRY`. To opt a file out, set `paths.tests` or `paths.testConfig` in `.mergeproof.json` (each replaces its default list).
+- If your `.mergeproof.json` already has `paths.tests` (an older `mergeproof init` could write it when it found no tests in the default places), it replaces the new default, so tests outside your list stay unprotected. Remove the key, or add the new globs to it.
+
+### Security
+- Tests in nested folders are protected by default: `paths.tests` now covers `test/`, `tests/` and `__tests__/` at any depth, a root `spec/`, `*.cy.*` and `*_spec.rb`. Before, a file such as `src/__tests__/math.js` counted as source, so an agent PR could weaken it and still merge as a refactor.
+- New tamper rule `testConfigEdited`: a PR that adds, edits, renames or deletes a test runner config or setup file (`paths.testConfig`, new), or a file that the base branch's test command, `package.json` test scripts or runner configs load, is `HUMAN`. One line in such a file can disarm every assertion while no test changes.
+- A new test file that asserts nothing, or only asserts constants, no longer proves a feature or bugfix: `RETRY` with the new reason `NO_ASSERTION` (JavaScript, TypeScript, Python and Go). `apply` repeats the check and refuses a verdict file that claims a proof without a new test that asserts anything.
+- An added test line that reads `++ /dev/null` is no longer mistaken for a diff header, which hid the lines after it from the skip-marker rule.
+
+### Fixed
+- The release workflow refuses a tag that does not match `package.json`, `src/version.mjs` and a non-empty CHANGELOG section (`scripts/check-release.mjs`), before it publishes or moves `v1`.
+
+### Changed
+- Skills v5: `mergeproof-bugfix` and `mergeproof-feature` tell the agent about both new rules.
+- `mergeproof init` no longer writes `paths.tests`: the defaults cover the folders it used to add.
+- ROADMAP marks MP-111, MP-122, MP-123 and MP-124 done.
+
 ## [1.1.0] - 2026-12-08
 
 ### Upgrading from 1.0.0

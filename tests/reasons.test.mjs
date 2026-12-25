@@ -7,6 +7,7 @@ import { REASON_CODES, REASON_PARAMS, renderReason } from '../src/reasons.mjs';
 
 const SAMPLE_PARAMS = {
   NO_NEW_TEST: {},
+  NO_ASSERTION: { path: 'tests/mul.test.mjs' },
   NEW_TEST_PASSES_ON_BASE: { path: 'tests/mul.test.mjs' },
   FLAKY_ON_BASE: { path: 'tests/mul.test.mjs', n: 1, m: 2 },
   FAILS_ON_HEAD: { path: 'tests/mul.test.mjs' },
@@ -22,6 +23,7 @@ test('REASON_CODES is the frozen list of weak-proof codes', () => {
   assert.ok(Object.isFrozen(REASON_CODES));
   assert.deepEqual([...REASON_CODES], [
     'NO_NEW_TEST',
+    'NO_ASSERTION',
     'NEW_TEST_PASSES_ON_BASE',
     'FLAKY_ON_BASE',
     'FAILS_ON_HEAD',
@@ -37,6 +39,7 @@ test('REASON_CODES is the frozen list of weak-proof codes', () => {
 test('every code declares exactly the parameters it takes', () => {
   assert.deepEqual(REASON_PARAMS, {
     NO_NEW_TEST: [],
+    NO_ASSERTION: ['path'],
     NEW_TEST_PASSES_ON_BASE: ['path'],
     FLAKY_ON_BASE: ['path', 'n', 'm'],
     FAILS_ON_HEAD: ['path'],
@@ -52,6 +55,7 @@ test('every code declares exactly the parameters it takes', () => {
 
 test('renderReason renders each code to the exact note text prove prints', () => {
   assert.equal(renderReason({ code: 'NO_NEW_TEST' }), 'no new test file to prove the change');
+  assert.equal(renderReason({ code: 'NO_ASSERTION', path: 'tests/mul.test.mjs' }), 'new test tests/mul.test.mjs asserts nothing about the change');
   assert.equal(renderReason({ code: 'NEW_TEST_PASSES_ON_BASE', path: 'tests/mul.test.mjs' }), 'new test tests/mul.test.mjs passes on base, so it proves nothing');
   assert.equal(renderReason({ code: 'FLAKY_ON_BASE', path: 'tests/mul.test.mjs', n: 1, m: 2 }), 'new test tests/mul.test.mjs is flaky on base (failed 1/2)');
   assert.equal(renderReason({ code: 'FAILS_ON_HEAD', path: 'tests/add.test.mjs' }), 'new test tests/add.test.mjs fails on head');
@@ -85,6 +89,7 @@ test('an unknown code or non-reason input is a TypeError', () => {
 
 test('a missing or wrongly-typed parameter is a TypeError', () => {
   for (const bad of [
+    { code: 'NO_ASSERTION' },
     { code: 'NEW_TEST_PASSES_ON_BASE' },
     { code: 'NEW_TEST_PASSES_ON_BASE', path: '' },
     { code: 'NEW_TEST_PASSES_ON_BASE', path: 7 },
