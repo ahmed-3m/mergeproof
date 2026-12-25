@@ -79,8 +79,10 @@ function stripJs(text) {
 
 // Calls through a name imported from an assertion package, `ok(x)` or
 // `a.ok(x)`, become `assert(x)`, so the rules below see them for what they are.
+// `fail` and `expect` keep the name they were exported under: `fail('wrong')` is
+// no check of a constant, and `expect(x)` has rules of its own.
 function nameAsserts(code, assertImports) {
-  const names = new Set();
+  const names = new Map(); // local name → what to read it as
   for (const at of assertImports) {
     const before = code.slice(Math.max(0, at - 1000), at).trimEnd();
     let declared = '';
@@ -93,12 +95,14 @@ function nameAsserts(code, assertImports) {
       if (/^\s*(?:require|await\s+import)\s*\($/.test(right)) declared = left.replace(/^\w+/, '');
     }
     // `{ ok, match as m }` or `{ match: m }`: the last word is the local name.
-    for (const part of declared.split(/[,{}]/)) {
-      const name = part.split(/[^\w$]+/).filter(Boolean).at(-1);
-      if (name) names.add(name);
+    const braces = declared.indexOf('{');
+    for (const { 0: part, index } of declared.matchAll(/[^,{}]+/g)) {
+      const words = part.split(/[^\w$]+/).filter(Boolean);
+      const own = braces >= 0 && index > braces && /^(?:fail|expect)$/.test(words[0]);
+      if (words.length > 0) names.set(words.at(-1), own ? words[0] : 'assert');
     }
   }
-  return names.size === 0 ? code : code.replace(/(?<![\w$.])[\w$]+(?=\s*[.(])/g, (w) => (names.has(w) ? 'assert' : w));
+  return names.size === 0 ? code : code.replace(/(?<![\w$.])[\w$]+(?=\s*[.(])/g, (w) => names.get(w) ?? w);
 }
 
 // An unclosed string or comment runs to its end, so no text is scanned twice.
@@ -121,10 +125,11 @@ const LANGUAGES = [
     drop: [
       /\bimport\b[^;\n]{0,1000}?\bfrom\s*""|\bimport\s*\{[^{}]*\}\s*from\s*""|\bimport\s*""/g,
       /\b(?:const|let|var)\s+(?:\{[^{}]*\}|[\w$]+)\s*=\s*(?:await\s+import|require)\s*\(\s*""\s*\)(?:\.\w+)*/g,
-      new RegExp(String.raw`\b(?:t\.)?assert(?:\.\w+)*\s*${ARGS}`, 'g'),
+      // Not assert.fail('wrong') or t.fail('wrong'): a constant message is all they take.
+      new RegExp(String.raw`\b(?:t\.)?assert(?:\.(?!fail\b)\w+)*\s*${ARGS}`, 'g'),
       // expect(true).toBe(true), or a bare expect(true); expect(true).toBe(f()) stays.
       new RegExp(String.raw`\bexpect\s*${ARGS}(?:(?:\s*\.\s*\w+)+\s*(?:${ARGS}|\(\s*\))|(?!\s*\.))`, 'g'),
-      new RegExp(String.raw`\bt\.\w+\s*${ARGS}`, 'g'),
+      new RegExp(String.raw`\bt\.(?!fail\b)\w+\s*${ARGS}`, 'g'),
     ],
     asserts: /assert|expect|should|verify|check|ensure|must|snapshot|throw|reject|fail|equal|compar|matches|\bcy\s*\.|\bt\s*\.\s*(?:ok|not|is|true|false|truthy|falsy|same|like|match|deep\w*|regex|error)\b|\bprocess\s*\.\s*exit/i,
   },
@@ -145,7 +150,7 @@ const LANGUAGES = [
     drop: [
       /^\s*import\s+(?:\([^()]*\)|[^\n]*)/gm,
       /\bfunc\s+\w+/g,
-      new RegExp(String.raw`\b(?:assert|require)\.\w+\s*\(\s*t\s*,\s*${CONST}(?:\s*,\s*${CONST})*\s*\)`, 'g'),
+      new RegExp(String.raw`\b(?:assert|require)\.(?!Fail)\w+\s*\(\s*t\s*,\s*${CONST}(?:\s*,\s*${CONST})*\s*\)`, 'g'),
     ],
     asserts: /\b\w+\.(?:Error|Errorf|Fatal|Fatalf|Fail|FailNow)\s*\(|assert|require|expect|should|verify|check|ensure|must|snapshot|panic|equal|diff/i,
     keep: /^[ \t]*\/\/[ \t]*(?:Unordered output|Output):/im, // an Example test: its comment is the assertion

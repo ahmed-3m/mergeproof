@@ -51,6 +51,21 @@ test('names imported from an assertion package count, their unused import does n
   assert.equal(use("import { ok } from '../src/ok.mjs';", 'ok(price());'), true);
 });
 
+test('a failure call is no check of a constant, whatever it is called', () => {
+  const use = (imports, call) => nothing('tests/price.test.mjs', `${imports}\ntest('price', (t) => { if (price() !== 3) ${call}; });`);
+  assert.equal(use("import { fail } from 'node:assert/strict';", "fail('wrong')"), false);
+  assert.equal(use("import a, { fail as f } from 'node:assert';", "f('wrong')"), false);
+  assert.equal(use("const { fail: f } = require('assert');", "f('wrong')"), false);
+  assert.equal(use("import * as a from 'node:assert';", "a.fail('wrong')"), false);
+  for (const call of ["assert.fail('wrong')", "t.fail('wrong')", "t.assert.fail('wrong')"]) assert.equal(use('', call), false, call);
+  assert.equal(use("import fail from 'node:assert';", 'fail(true)'), true, 'the name of the whole package is no failure call');
+  assert.equal(nothing('a_test.go', 'package a\nfunc TestA(t *testing.T) { if Price() != 3 { assert.Fail(t, "no") } }'), false);
+  assert.equal(nothing('a_test.go', 'package a\nfunc TestA(t *testing.T) { assert.True(t, true) }'), true);
+  // chai's expect, imported by name, follows the rules for expect.
+  assert.equal(use("import { expect } from 'chai';", 'expect(true).to.equal(true)'), true);
+  assert.equal(use("import { expect as e } from 'chai';", 'e(price()).to.equal(3)'), false);
+});
+
 test('a template with a value in it is not a constant, a regex is not code', () => {
   for (const [body, empty] of [
     ["assert.equal(`${price()}`, '3');", false],

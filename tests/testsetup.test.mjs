@@ -129,6 +129,21 @@ test('a runner config the command names is read, whatever it is called', () => {
   assert.deepEqual(Object.keys(found).sort(), ['arm.ts', 'cfg/arm.ts', 'cfg/shared.ts', 'cfg/unit.ts']);
 });
 
+test('quoted and bare text that touch are one argument', () => {
+  const files = { 'cfg/unit.ts': null, 'web/x.mjs': null, 'x.mjs': null, 'run.mjs': null };
+  const named = (testCommand) => namedConfigs({ paths: Object.keys(files), texts: {}, testCommand, testFileCommand: 'node --test' });
+  for (const command of ['vitest --config="cfg/unit.ts"', "vitest --config='cfg/unit.ts'", 'vitest --config="cfg"/unit.ts', 'jest -c"cfg/unit.ts"', `sh -c 'vitest --config="cfg/unit.ts"'`]) {
+    assert.deepEqual(named(command), ['cfg/unit.ts'], command);
+  }
+  for (const [command, found] of [
+    ['mocha -r"./x.mjs"', ['x.mjs']],
+    ['NODE_OPTIONS="--import ./x.mjs" node --test', ['x.mjs']],
+    ['LABEL="unit tests" node run.mjs', ['run.mjs']],
+    ['npm -C"web" exec node x.mjs', ['web/x.mjs', 'x.mjs']],
+    ['cmd /c"node run.mjs"', ['run.mjs']],
+  ]) assert.deepEqual(Object.keys(setup(command, files)).sort(), found, command);
+});
+
 test('a config value ends where the next property starts', () => {
   const files = { 'src/math.mjs': null, 'arm.mjs': null, 'env.mjs': null };
   const keys = (config) => Object.keys(setup('vitest run', { ...files, 'vitest.config.mjs': config })).filter((p) => p in files).sort();
@@ -140,10 +155,10 @@ test('a config value ends where the next property starts', () => {
 });
 
 test('the file behind a linked setup file or config is protected with the link', () => {
-  const repo = createRepo({ ...BASE_FILES, 'lib/hook.mjs': '// hook\n', 'shared/env/arm.mjs': '// arm\n', 'cfg/v.mjs': "export default { test: { setupFiles: ['./deep.mjs'] } };\n", 'cfg/deep.mjs': '// deep\n', 'lib/other.mjs': '// other\n' });
+  const repo = createRepo({ ...BASE_FILES, 'lib/hook.mjs': '// hook\n', 'shared/env/arm.mjs': '// arm\n', 'cfg/v.mjs': "export default { test: { setupFiles: ['./deep.mjs'] } };\n", 'cfg/deep.mjs': '// deep\n', 'lib/other.mjs': '// other\n', 'top.mjs': '// top\n', 'up.mjs': '// up\n' });
   try {
     // Symlink blobs, so the fixture works where core.symlinks is off (Windows).
-    for (const [path, target] of [['hook.mjs', 'lib/hook.mjs'], ['env', 'shared/env'], ['vitest.config.mjs', 'cfg/v.mjs'], ['loop.mjs', 'loop.mjs'], ['out.mjs', '../out.mjs']]) {
+    for (const [path, target] of [['hook.mjs', 'lib/hook.mjs'], ['env', 'shared/env'], ['vitest.config.mjs', 'cfg/v.mjs'], ['loop.mjs', 'loop.mjs'], ['out.mjs', '../out.mjs'], ['root', '.'], ['sub/up', '..']]) {
       repo.write({ 'link.tmp': target });
       const oid = repo.git(['hash-object', '-w', 'link.tmp']);
       repo.write({ 'link.tmp': null });
@@ -151,7 +166,7 @@ test('the file behind a linked setup file or config is protected with the link',
     }
     repo.git(['commit', '--quiet', '-m', 'chore: links']);
     const baseSha = repo.git(['rev-parse', 'HEAD']);
-    const config = parseConfig(JSON.stringify({ testCommand: 'node --import ./hook.mjs --import env/arm.mjs --import ./loop.mjs --import ./out.mjs --test', testFileCommand: 'node --test' }));
+    const config = parseConfig(JSON.stringify({ testCommand: 'node --import ./hook.mjs --import env/arm.mjs --import ./loop.mjs --import ./out.mjs --import ./root/top.mjs --import ./sub/up/root/up.mjs --test', testFileCommand: 'node --test' }));
     const edit = (path) => {
       repo.git(['checkout', '--quiet', '-B', 'agent/x', baseSha]);
       repo.write({ [path]: '// edited\n' });
@@ -163,6 +178,7 @@ test('the file behind a linked setup file or config is protected with the link',
     assert.deepEqual(edit('shared/env/arm.mjs'), ['edits test setup shared/env/arm.mjs, which the test command loads']);
     assert.deepEqual(edit('cfg/v.mjs'), ['edits test setup cfg/v.mjs, which vitest.config.mjs loads']);
     assert.deepEqual(edit('cfg/deep.mjs'), ['edits test setup cfg/deep.mjs, which cfg/v.mjs loads']);
+    for (const p of ['top.mjs', 'up.mjs']) assert.deepEqual(edit(p), [`edits test setup ${p}, which the test command loads`], 'through a link to the repo root');
     assert.deepEqual(edit('lib/other.mjs'), []);
   } finally {
     repo.cleanup();

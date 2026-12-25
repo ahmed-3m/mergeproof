@@ -501,6 +501,54 @@ test('an asset name exempts only content that cannot be code', () => {
   }
 });
 
+test('files and diffs too large to read get a verdict, not a crash', () => {
+  const repo = createRepo();
+  const tooLarge = () => { throw Object.assign(new Error('spawnSync git ENOBUFS'), { code: 'ENOBUFS' }); };
+  const run = (config, baseSha, headSha, title, overGit = {}) =>
+    evaluate({ root: repo.dir, baseSha, headSha, config, claims: { subjects: [title] }, ci: 'green', agent: 'claude-code', model: 'glm-5.2', ledger: SEEDED }, { ...defaultDeps, git: { ...defaultDeps.git, ...overGit } });
+  const texts = (res) => res.tamperNotes.map((n) => n.text);
+  try {
+    const base = repo.git(['rev-parse', 'HEAD']);
+    const config = parseConfig(repo.git(['show', `${base}:.mergeproof.json`]));
+    // Just over the 64 MiB the gate reads from one command.
+    const big = (start, fill) => Buffer.concat([Buffer.from(start, 'latin1'), Buffer.alloc(65 * 1024 * 1024, fill)]);
+    repo.branch('agent/big').write({ 'src/math.mjs': `// math\n${BASE_FILES['src/math.mjs']}` });
+    writeFileSync(join(repo.dir, 'logo.png'), big('\x89PNG\0', 'x\n'));
+    const assets = repo.commit('chore: media');
+    assert.deepEqual(changedFiles(repo.dir, base, assets).map((f) => [f.path, f.added]), [['logo.png', 0], ['src/math.mjs', 1]]);
+    const strict = { ...config, proof: { ...config.proof, minDiffCoverage: 0.8, minRefactorCoverage: 0 } };
+    assert.match(JSON.stringify(run(config, base, assets, 'chore: media').verdict), /"HUMAN".*cannot measure whether tests run logo\.png/, 'like a small image');
+    assert.equal(run(strict, base, assets, 'chore: media').verdict.verdict, 'MERGE', 'the image is not in the share of lines run');
+
+    // Not an asset: its lines count, though nothing can show them. A video next to the tests has none.
+    writeFileSync(join(repo.dir, 'tests/clip.mp4'), big('\0\0\0 ftyp', 'x\n'));
+    writeFileSync(join(repo.dir, 'lib.wasm'), big('\0asm', `${'x'.repeat(1023)}\n`));
+    const wasm = repo.commit('chore: wasm');
+    const count = (from, to) => changedFiles(repo.dir, from, to).map(({ path, status, added, deleted }) => [path, status, added, deleted]);
+    assert.deepEqual(count(assets, wasm), [['lib.wasm', 'A', 65 * 1024, 0], ['tests/clip.mp4', 'A', 0, 0]]);
+    assert.deepEqual(count(wasm, assets), [['lib.wasm', 'D', 0, 65 * 1024], ['tests/clip.mp4', 'D', 0, 0]]);
+    assert.deepEqual(texts(run(config, assets, wasm, 'chore: wasm')), [`diff is ${65 * 1024} lines (limit ${config.limits.maxDiffLines})`]);
+
+    writeFileSync(join(repo.dir, 'lib.wasm'), '');
+    const empty = repo.commit('chore: empty');
+    assert.deepEqual(count(wasm, empty), [['lib.wasm', 'M', 0, 65 * 1024]]);
+    assert.deepEqual(count(empty, wasm), [['lib.wasm', 'M', 65 * 1024, 0]]);
+
+    // One endless line passes the line limit, but nobody read it.
+    repo.git(['checkout', '--quiet', '-B', 'agent/line', base]);
+    repo.write({ 'src/math.mjs': `// math\n${BASE_FILES['src/math.mjs']}` });
+    const line = repo.commit('chore: line');
+    assert.match(JSON.stringify(run(config, base, line, 'chore: line', { diff: tooLarge }).verdict), /"HUMAN".*could not measure/);
+    assert.equal(run(strict, base, line, 'chore: line').verdict.verdict, 'MERGE');
+    assert.equal(run(strict, base, line, 'chore: line', { diff: tooLarge }).verdict.verdict, 'RETRY');
+    const unread = run(config, base, line, 'chore: line', { addedLines: tooLarge });
+    assert.deepEqual([unread.verdict.verdict, ...texts(unread)], ['HUMAN', 'the diff of the test files is too large to read']);
+    assert.throws(() => run(config, base, line, 'chore: line', { addedLines: () => { throw new Error('git broke'); } }), /git broke/, 'any other error still stops the gate');
+  } finally {
+    repo.cleanup();
+  }
+});
+
 test('a NUL byte hides no lines from the diff, the size limit or the skip rule', () => {
   const repo = createRepo();
   try {

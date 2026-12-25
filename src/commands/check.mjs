@@ -78,10 +78,18 @@ export function evaluate({ root, baseSha, headSha, config, configSha = null, cla
   // inspect() already held the PR for a file that cannot be measured.
   const sources = bucketPaths(files.map((f) => f.path), config).source;
   const wantMeasure = kind === 'refactor' && config.proof.minRefactorCoverage > 0 && sources.every((p) => MEASURABLE.test(p));
-  const diffAdded = wantCoverage || wantMeasure ? addedLineNumbers(deps.git.diff(root, baseSha, headSha)) : null;
   const addedCounts = Object.fromEntries(files.map((f) => [f.path, f.added]));
   // An image has no lines to run; one that git counts lines in is text, so it stays in.
   const sourceFiles = wantCoverage || wantMeasure ? sources.filter((p) => addedCounts[p] > 0 || !git.BINARY_ASSET.test(p)) : [];
+  let diffAdded = {};
+  let unread = false; // too large to read: no line of it is known to have run
+  try {
+    const paths = files.filter((f) => f.added !== 0 && sourceFiles.includes(f.path)).flatMap((f) => (f.oldPath ? [f.oldPath, f.path] : [f.path]));
+    if (paths.length > 0) diffAdded = addedLineNumbers(deps.git.diff(root, baseSha, headSha, paths));
+  } catch (err) {
+    if (!git.isTooLarge(err)) throw err;
+    unread = true;
+  }
   let measured = null; // of the last full head run, the one that decides
   const trees = {};
   let sandboxed = null; // { user, home, modules } once the first worktree is handed over
@@ -123,7 +131,7 @@ export function evaluate({ root, baseSha, headSha, config, configSha = null, cla
       measured = measureAddedLines({ addedLinesByFile: diffAdded, addedCounts, sourceFiles, v8Coverage: run.v8Coverage ?? [], repoRoot: dir });
     }
     if (collect && wantCoverage && Array.isArray(run.v8Coverage)) {
-      run.coverageRatio = computeDiffCoverage({ addedLinesByFile: diffAdded, sourceFiles, v8Coverage: run.v8Coverage, repoRoot: dir }).ratio;
+      run.coverageRatio = unread ? 0 : computeDiffCoverage({ addedLinesByFile: diffAdded, sourceFiles, v8Coverage: run.v8Coverage, repoRoot: dir }).ratio;
     }
     return run;
   };

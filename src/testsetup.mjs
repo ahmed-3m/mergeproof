@@ -24,7 +24,7 @@ const PACKAGE_MANAGERS = new Set(['npm', 'pnpm', 'yarn', 'bun']);
 const MONOREPO = new Set(['turbo', 'nx', 'lerna']);
 const ALL_PACKAGES = /^(?:-w|-ws|-r|-F|--workspaces?|--filter|--recursive|workspaces?)(?:=|$)/;
 // Options that move a command to another directory.
-const DIR_OPTION = /^(?:-C|--prefix|--cwd|--dir|--directory)(?:=(.*))?$/;
+const DIR_OPTION = /^(?:-C|--prefix|--cwd|--dir|--directory)(?:=(.*))?$|^-C(.+)$/;
 // Shell syntax after which a `cd` may no longer hold: a subshell, a pipe, a background job, going back.
 const LEAVES_DIR = /[()]|\bpopd\b|\bcd\s+-|(?:^|[^&])&(?!&)|(?:^|[^|])\|(?!\|)/;
 // Programs that run a directory's index file; for a test runner a bare directory only says where the tests are.
@@ -33,14 +33,15 @@ const INTERPRETERS = new Set(['node', 'tsx', 'ts-node', 'bun', 'deno', 'python',
 const SHELLS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'pwsh', 'powershell', 'cmd']);
 const SHELL_COMMAND = /^(?:-\w*c|-command|\/c)$/i;
 // Options of a test runner that name its config, whatever the file is called.
-const CONFIG_OPTION = /^(?:-c|--config|--config-file|--configuration|--rcfile|--nycrc-path|--workspace|--opts)(?:=(.*))?$/;
+const CONFIG_OPTION = /^(?:-c|--config|--config-file|--configuration|--rcfile|--nycrc-path|--workspace|--opts)(?:=(.*))?$|^-c(.+)$/;
 // How often one script is followed with different arguments: a script that
 // calls itself with one more argument would never end.
 const MAX_FORWARDS = 20;
 
 const OPERATOR = /^(?:&&|\|\||[;|&\n()])$/;
-const TOKEN = /"(?:\\[\s\S]|[^"\\])*"|'[^']*'|&&|\|\||[;|&\n()]|[^\s"';|&()]+/g;
-const unquote = (w) => (w[0] === '"' ? w.slice(1, -1).replaceAll('\\"', '"') : w[0] === "'" ? w.slice(1, -1) : w);
+// Quoted and bare text that touch are one word, as in a shell: --config="a b.ts".
+const TOKEN = /(?:"(?:\\[\s\S]|[^"\\])*"|'[^']*'|[^\s"';|&()])+|&&|\|\||[;|&\n()]/g;
+const unquote = (w) => w.replace(/"((?:\\[\s\S]|[^"\\])*)"|'([^']*)'/g, (_, double, single) => single ?? double.replaceAll('\\"', '"'));
 const quote = (w) => (/^[^\s"';|&()]+$/.test(w) ? w : w.includes("'") ? `"${w.replaceAll('"', '\\"')}"` : `'${w}'`);
 /** The words of each simple command; an operator inside quotes does not split. */
 function segments(command) {
@@ -159,7 +160,7 @@ function commandFiles(command, { tree, dir: startDir, scripts, seen = new Map(),
     let dir = cwd;
     all.forEach((w, n) => {
       const m = DIR_OPTION.exec(w);
-      if (m) dir = enter(cwd, m[1] ?? all[n + 1] ?? '.');
+      if (m) dir = enter(cwd, m[1] ?? m[2] ?? all[n + 1] ?? '.');
     });
     // Where the command most likely runs, then everywhere else it might.
     const dirs = [...new Set([dir, cwd, ...(leaves ? visited : [])])];
@@ -199,7 +200,7 @@ function commandFiles(command, { tree, dir: startDir, scripts, seen = new Map(),
       const toShell = n > i && SHELLS.has(program) && (SHELL_COMMAND.test(all[n - 1]) || /\s/.test(w));
       if (!toShell && !/[;|&\n()]/.test(w)) return;
       // cmd and PowerShell take every word after the option.
-      const text = toShell && /^(?:cmd|pwsh|powershell)$/.test(program) && n < all.length - 1 ? all.slice(n).map(quote).join(' ') : w;
+      const text = toShell && /^(?:cmd|pwsh|powershell)$/.test(program) && n < all.length - 1 ? all.slice(n).map(quote).join(' ') : program === 'cmd' ? w.replace(/^\/c(?=\S)/i, '') : w; // cmd /c"..."
       if (text.length < command.length) for (const d of dirs) nested(text, d);
     });
     if (program === 'make') {
@@ -215,10 +216,11 @@ function commandFiles(command, { tree, dir: startDir, scripts, seen = new Map(),
       args.forEach((a, n) => {
         const at = joinDir(dir, a);
         const testDir = !INTERPRETERS.has(program) && !a.startsWith('-') && !args[n - 1]?.startsWith('-') && at !== null && !tree.find(at) && isDir(at);
-        if (!testDir) found.push(...refs(a.startsWith('-') ? a.slice(a.indexOf('=') + 1) : a)); // not `vitest run src`
+        const value = !a.startsWith('-') ? a : a.includes('=') ? a.slice(a.indexOf('=') + 1) : a.replace(/^-\w/, ''); // -r./x.mjs
+        if (!testDir) found.push(...refs(value)); // not `vitest run src`
         if (INTERPRETERS.has(program) || SHELLS.has(program) || (program === 'mocha' && a === '-c')) return; // mocha -c is --color
         const option = CONFIG_OPTION.exec(a);
-        const config = option ? option[1] ?? args[n + 1] : program === 'karma' && !a.startsWith('-') ? a : null;
+        const config = option ? option[1] ?? option[2] ?? args[n + 1] : program === 'karma' && !a.startsWith('-') ? a : null;
         for (const path of config ? refs(config) : []) if (tree.find(path)) configs.push(...dirs.map((d) => ({ path, dir: d })));
       });
     }

@@ -96,6 +96,36 @@ export const BINARY_ASSET = /\.(?:png|jpe?g|gif|webp|avif|hei[cf]|jxl|ico|bmp|ti
 // headers look like that; `// \0` and `GIF89a/*\0*\/=1` do not.
 const NOT_CODE = /^(?:[^'"`/<>#\0-\x08\x0e-\x1f\x7f\ufffd]*[\0-\x08\x0e-\x1f\x7f\ufffd]|%PDF)/;
 
+/** Is this the error of a git command that wrote more than the gate reads? */
+export const isTooLarge = (err) => err?.code === 'ENOBUFS';
+
+// The start of a file is enough for NOT_CODE, and an asset can be larger than
+// anything the gate reads whole. A character cut in half at the end is dropped:
+// it would look like bytes that are not text.
+function cannotBeCode(repoRoot, sha, path) {
+  const res = runProcess('git', [...SAFE_CONFIG, 'show', `${sha}:${path}`], { cwd: repoRoot, maxBuffer: 64 * 1024, truncate: true });
+  return NOT_CODE.test(res.truncated ? res.stdout.replace(/\ufffd+$/, '') : res.stdout);
+}
+
+// [added, deleted] of a file git takes for binary. When its diff is too large
+// to read, every line counts as changed: more than the truth, never less.
+function binaryLines(repoRoot, base, head, { path, oldPath, status }) {
+  try {
+    return countLines(diff(repoRoot, base, head, oldPath ? [oldPath, path] : [path]));
+  } catch (err) {
+    if (!isTooLarge(err)) throw err;
+    return [status === 'D' ? 0 : lineCount(repoRoot, head, path), status === 'A' ? 0 : lineCount(repoRoot, base, oldPath ?? path)];
+  }
+}
+
+function lineCount(repoRoot, sha, path) {
+  const res = git(repoRoot, ['grep', '--text', '--count', '-h', '--no-color', '--full-name', '-F', '-e', '', sha, '--', `:(literal)${path}`], { allowFail: true });
+  if (res.code === 1 && !res.stderr.trim()) return 0; // an empty file
+  const n = Number(res.stdout.trim() || NaN);
+  if (res.code !== 0 || !Number.isInteger(n)) throw new Error(`cannot count the lines of ${path}`);
+  return n;
+}
+
 /** [{ path, status: 'A'|'M'|'D'|'R', oldPath?, added, deleted }] between two commits. */
 export function changedFiles(repoRoot, base, head) {
   const files = new Map();
@@ -125,7 +155,7 @@ export function changedFiles(repoRoot, base, head) {
     const f = files.get(path);
     if (f) {
       if (added !== '-') [f.added, f.deleted] = [Number(added), Number(deleted)];
-      else if (!BINARY_ASSET.test(path) || (f.status !== 'D' && !NOT_CODE.test(showFile(repoRoot, head, path) ?? ''))) [f.added, f.deleted] = countLines(diff(repoRoot, base, head, oldPath ? [oldPath, path] : [path]));
+      else if (!BINARY_ASSET.test(path) || (f.status !== 'D' && !cannotBeCode(repoRoot, head, path))) [f.added, f.deleted] = binaryLines(repoRoot, base, head, { path, oldPath, status: f.status });
     }
   }
   return [...files.values()];

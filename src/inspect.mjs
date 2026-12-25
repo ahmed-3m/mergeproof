@@ -13,7 +13,8 @@ const IMPORT_HOPS = 5;
 // Lines that may hold an import; instructionImports does the real parsing.
 const IMPORT_LINE = '(^|[[:space:]])@[^[:space:]]';
 
-const inRepo = (p) => Boolean(p) && p !== '.' && p !== '..' && !p.startsWith('../') && !p.startsWith('/');
+// `.` is in: a link may point at the repo's root.
+const inRepo = (p) => Boolean(p) && p !== '..' && !p.startsWith('../') && !p.startsWith('/');
 
 /**
  * The base tree's symlinks: `(p) => { link, to }` for the first component of
@@ -38,7 +39,7 @@ function linkFollower(root, baseSha, deps, tree) {
       const link = links.get(parts.slice(0, n).join('/').toLowerCase());
       if (link === undefined) continue;
       const t = target(link);
-      return { link, to: t === null ? null : [t, ...parts.slice(n)].join('/') };
+      return { link, to: t === null ? null : posix.join(t, ...parts.slice(n)) };
     }
     return null;
   };
@@ -149,11 +150,21 @@ export function inspect({ root, baseSha, headSha, config, claims, issueLabels = 
   const testFiles = files
     .filter((f) => f.status !== 'D' && matchesAny(f.path, config.paths.tests) && SAFE_PATH.test(f.path))
     .map((f) => f.path);
-  const addedLines = deps.git.addedLines(root, baseSha, headSha, testFiles);
+  // A fixture without lines (an image, a video) has nothing to read.
+  const withLines = testFiles.filter((p) => files.find((f) => f.path === p).added !== 0);
+  let addedLines = {};
+  let unread = null;
+  try {
+    addedLines = deps.git.addedLines(root, baseSha, headSha, withLines);
+  } catch (err) {
+    if (!git.isTooLarge(err)) throw err;
+    unread = { ok: false, rule: 'diffTooLarge', text: 'the diff of the test files is too large to read' };
+  }
   const tree = deps.git.listFiles(root, baseSha);
   const followLink = linkFollower(root, baseSha, deps, tree);
   const instructionImports = importedInstructions(root, baseSha, config, deps, tree, followLink);
   const tamperNotes = detectTampering({ kind, files, addedLines, claims, config, instructionImports, testSetup: testSetup(root, baseSha, config, deps, tree, followLink) });
+  if (unread && !tamperNotes.some((n) => n.rule === unread.rule)) tamperNotes.push(unread);
   const humanOnly = config.paths?.humanOnly ?? [];
   const holdPath = touchedPaths.find((p) => matchesAny(p, humanOnly));
   const holdNotes = holdPath ? [{ ok: false, text: `touches a human-only path: ${holdPath}` }] : [];
