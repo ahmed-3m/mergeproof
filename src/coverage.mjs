@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
+import { lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { isAbsolute, join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -285,7 +285,7 @@ function repoPathOf(url, base, realBase) {
 }
 
 function readSource(path) {
-  return existsSync(path) ? readFileSync(path, 'utf8') : null;
+  return statSync(path, { throwIfNoEntry: false })?.isFile() ? readFileSync(path, 'utf8') : null;
 }
 
 /** realpath of the tree root for URL comparison; the path itself when absent. */
@@ -397,8 +397,9 @@ export function measureAddedLines({ addedLinesByFile, addedCounts = {}, sourceFi
     const added = addedLinesByFile?.[f]?.length ?? 0;
     if (added !== (addedCounts[f] ?? added)) return true;
     const path = join(repoRoot, f);
-    if (!existsSync(path)) return false; // deleted
-    return !lstatSync(path).isFile() || (added > 0 && HIDDEN_NEWLINE.test(readSource(path)));
+    const stat = lstatSync(path, { throwIfNoEntry: false }); // the link itself, also when it dangles
+    if (!stat) return added > 0; // else deleted
+    return !stat.isFile() || (added > 0 && HIDDEN_NEWLINE.test(readSource(path)));
   });
   const blind = Object.keys(loaded).length === 0 || (sourceFiles ?? []).some((f) => inexact.has(f) && !loaded[f] && addedLinesByFile?.[f]?.length > 0);
   return { ...counted, measured: !unclear && (counted.total === 0 || !blind) };

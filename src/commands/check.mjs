@@ -79,8 +79,9 @@ export function evaluate({ root, baseSha, headSha, config, configSha = null, cla
   const sources = bucketPaths(files.map((f) => f.path), config).source;
   const wantMeasure = kind === 'refactor' && config.proof.minRefactorCoverage > 0 && sources.every((p) => MEASURABLE.test(p));
   const diffAdded = wantCoverage || wantMeasure ? addedLineNumbers(deps.git.diff(root, baseSha, headSha)) : null;
-  const sourceFiles = wantCoverage || wantMeasure ? sources.filter((p) => !git.BINARY_ASSET.test(p)) : [];
   const addedCounts = Object.fromEntries(files.map((f) => [f.path, f.added]));
+  // An image has no lines to run; one that git counts lines in is text, so it stays in.
+  const sourceFiles = wantCoverage || wantMeasure ? sources.filter((p) => addedCounts[p] > 0 || !git.BINARY_ASSET.test(p)) : [];
   let measured = null; // of the last full head run, the one that decides
   const trees = {};
   let sandboxed = null; // { user, home, modules } once the first worktree is handed over

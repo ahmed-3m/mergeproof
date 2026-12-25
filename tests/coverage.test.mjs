@@ -4,7 +4,7 @@
 // and an honest change whose tests do still merges.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -297,6 +297,11 @@ test('honest changes whose tests execute the new code still merge', () => {
     assert.equal(bugfix.verdict.verdict, 'MERGE', JSON.stringify(bugfix.verdict));
     assert.equal(bugfix.proof.ok, true);
 
+    // The same with an image beside it; code in a file named like one is not an image.
+    const beside = (body) => gate({ 'src/math.mjs': FIXED_MATH, 'src/x.png': body, 'tests/mul.test.mjs': testFile('mul by 3', ['assert.equal(mul(3, 2), 6);']) }, 'fix: mul by 3', ['bug']);
+    assert.equal(beside('\0\n\n\n').verdict.verdict, 'MERGE');
+    assert.equal(beside('module.exports = () => {\n  const a = 1;\n  return a;\n};\n').verdict.verdict, 'RETRY');
+
     // Refactor: the rewritten line runs in the existing suite.
     const refactor = gate(
       { 'src/math.mjs': BASE_FILES['src/math.mjs'].replace('return a + b;', 'return [a, b].reduce((x, y) => x + y, 0);') },
@@ -409,11 +414,49 @@ test('measureAddedLines: a diff that shows fewer lines than git counts is not me
   assert.equal(measureAddedLines({ ...input, addedCounts: { 'src/a.mjs': 0 } }).measured, true);
 });
 
+test('measureAddedLines: a link in place of a source file, dangling or not, is not measured', () => {
+  const root = mkdtempSync(join(tmpdir(), 'mergeproof-link-'));
+  try {
+    mkdirSync(join(root, 'real'));
+    // Junctions need no privilege on Windows; elsewhere the type is ignored.
+    symlinkSync(join(root, 'real'), join(root, 'live.mjs'), 'junction');
+    symlinkSync(join(root, 'gone'), join(root, 'dangling.mjs'), 'junction');
+    const measured = (f, lines) => measureAddedLines({ sourceFiles: [f], v8Coverage: [], repoRoot: root, addedLinesByFile: { [f]: lines } }).measured;
+    assert.equal(measured('live.mjs', [1]), false);
+    assert.equal(measured('dangling.mjs', [1]), false);
+    assert.equal(measured('absent.mjs', [1]), false, 'lines were added to a file that is not there');
+    assert.equal(measured('absent.mjs', []), true, 'a deleted file');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('an asset name exempts only content that cannot be code', () => {
+  const repo = createRepo();
+  const bytes = (...parts) => Buffer.concat([...parts.map((p) => Buffer.from(p)), Buffer.from('\0\n\n\n')]);
+  const code = 'module.exports = () => 1;\n';
+  try {
+    const base = repo.git(['rev-parse', 'HEAD']);
+    repo.branch('agent/a');
+    const files = {
+      'real.png': bytes([0x89], 'PNG\r\n'), 'real.jpg': bytes([0xff, 0xd8, 0xff]), 'real.gif': bytes('GIF89a', [0x10, 0]), 'real.woff2': bytes('wOF2', [0, 1, 0, 0]),
+      'real.webp': bytes('RIFF', [0x1a, 2, 0, 0], 'WEBP'), 'real.pdf': bytes('%PDF-1.7\n'), 'real.zip': bytes('PK', [3, 4]),
+      'byte.png': bytes('// ', [0], '\n', code), 'text.png': Buffer.from(code), 'poly.gif': bytes('GIF89a/*', [0], '*/=1;\n', code),
+    };
+    for (const [p, body] of Object.entries(files)) writeFileSync(join(repo.dir, p), body);
+    const head = repo.commit('feat: assets');
+    const added = Object.fromEntries(changedFiles(repo.dir, base, head).map((f) => [f.path, f.added]));
+    for (const p of Object.keys(files)) assert.equal(added[p] === 0, p.startsWith('real'), `${p}: ${added[p]}`);
+  } finally {
+    repo.cleanup();
+  }
+});
+
 test('a NUL byte hides no lines from the diff, the size limit or the skip rule', () => {
   const repo = createRepo();
   try {
     const base = repo.git(['rev-parse', 'HEAD']);
-    repo.branch('agent/n').write({ 'src/n.mjs': `// \0\n${'0;\n'.repeat(9)}`, 'tests/n.test.mjs': '// \0\ntest.skip();\n', 'logo.png': '\0\n\n\n' });
+    repo.branch('agent/n').write({ 'src/n.mjs': `// \0\n${'0;\n'.repeat(9)}`, 'tests/n.test.mjs': '// \0\ntest.skip();\n', 'logo.png': '\0\n\n\n' }); // no program starts with a NUL
     const head = repo.commit('chore: n');
     const added = Object.fromEntries(changedFiles(repo.dir, base, head).map((f) => [f.path, f.added]));
     assert.deepEqual(added, { 'src/n.mjs': 10, 'tests/n.test.mjs': 2, 'logo.png': 0 });

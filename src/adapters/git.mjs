@@ -84,10 +84,17 @@ export function showFile(repoRoot, sha, path) {
   return res.code === 0 ? res.stdout : null;
 }
 
-// Files no runtime executes as code. Git counts no lines for anything it takes
-// for binary, and one NUL byte makes it take a source file for binary, so only
-// these are allowed to have no line count.
+// Git counts no lines for anything it takes for binary, and one NUL byte makes
+// it take a source file for binary. So only these may have no line count, and
+// only when their content cannot be JavaScript either: `require('./x.png')` runs
+// whatever text is in there.
 export const BINARY_ASSET = /\.(?:png|jpe?g|gif|webp|avif|ico|bmp|tiff?|pdf|woff2?|ttf|otf|eot|mp[34]|webm|ogg|wav|mov|zip|gz|tgz)$/i;
+
+// Whether this cannot be a JavaScript program: a control character, or bytes
+// that are not UTF-8 text, with nothing before it that could open the comment,
+// string or regex it would have to sit in. Real image, font, media and archive
+// headers look like that; `// \0` and `GIF89a/*\0*\/=1` do not.
+const NOT_CODE = /^(?:[^'"`/<>#\0-\x08\x0e-\x1f\x7f\ufffd]*[\0-\x08\x0e-\x1f\x7f\ufffd]|%PDF)/;
 
 /** [{ path, status: 'A'|'M'|'D'|'R', oldPath?, added, deleted }] between two commits. */
 export function changedFiles(repoRoot, base, head) {
@@ -118,7 +125,7 @@ export function changedFiles(repoRoot, base, head) {
     const f = files.get(path);
     if (f) {
       if (added !== '-') [f.added, f.deleted] = [Number(added), Number(deleted)];
-      else if (!BINARY_ASSET.test(path)) [f.added, f.deleted] = countLines(diff(repoRoot, base, head, oldPath ? [oldPath, path] : [path]));
+      else if (!BINARY_ASSET.test(path) || (f.status !== 'D' && !NOT_CODE.test(showFile(repoRoot, head, path) ?? ''))) [f.added, f.deleted] = countLines(diff(repoRoot, base, head, oldPath ? [oldPath, path] : [path]));
     }
   }
   return [...files.values()];
