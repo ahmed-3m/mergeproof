@@ -35,13 +35,14 @@
 | `tests/benchmarks.test.mjs`, `tests/fixtures/` | The pre-registered scenarios, run against real git repos |
 | `benchmarks/specs.md` | Pre-registered gate scenarios with expected verdicts |
 | `demo/` | Demo repo plan and seeded ledger |
+| `.claude-plugin/`, `plugin/` | Claude Code plugin (agent side only): manifest and marketplace, the `check`/`init` commands, and the `gh pr create` preflight hook. The repo root is the plugin, so `skills/` ships in it as is |
 
 ## Conventions
 
 - Conventional Commits (`feat:`, `fix:`, `docs:`, `test:`, `ci:`, `chore:`).
 - Update `CHANGELOG.md` under `[Unreleased]` in the same change.
 - When a stub is implemented, add tests for it and keep its exported names (the structure suite enforces them).
-- Version lives in two places: `package.json` and `src/version.mjs` (test-enforced).
+- Version lives in three places: `package.json`, `src/version.mjs` and `.claude-plugin/plugin.json` (test-enforced).
 
 ## This repo gates itself
 
