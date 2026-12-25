@@ -18,6 +18,7 @@ import { addedLines, changedFiles, diff } from '../src/adapters/git.mjs';
 import { readLedger } from '../src/ledger.mjs';
 
 const SEEDED = readLedger(resolve('demo/ledger.json'));
+const CAN_STRIP = typeof nodeModule.stripTypeScriptTypes === 'function';
 const UNCOVERED_NOTE = /diff line coverage is \d+% \(needs 80%\)/;
 
 test('addedLineNumbers reads multi-file, multi-hunk diffs, with or without context', () => {
@@ -382,7 +383,8 @@ test('measureAddedLines only trusts coverage of the text on disk', () => {
   assert.deepEqual(seen([['src/a.mjs', text.length + 900], ['src/a.mjs', text.length]]), [1, 1, true], 'one process ran it as written');
   // Node's own type stripping keeps the offsets and appends a sourceURL comment.
   const stripped = (url) => text.length + `\n\n//# sourceURL=${url}`.length;
-  assert.deepEqual(seen([['src/a.ts', stripped]], { 'src/a.ts': text }), [1, 1, true]);
+  // A Node without the stripper (18) cannot tell which lines it erases: a hold.
+  assert.deepEqual(seen([['src/a.ts', stripped]], { 'src/a.ts': text }), CAN_STRIP ? [1, 1, true] : [0, 1, false]);
   assert.deepEqual(seen([['src/a.mjs', stripped]], { 'src/a.mjs': text }), [0, 1, false]);
   // Nothing executable added: there is nothing to run.
   assert.equal(measure({ 'src/a.mjs': '// note\n\n' }, []).measured, true);
@@ -435,7 +437,7 @@ test('measureAddedLines: a link in place of a source file, dangling or not, is n
   }
 });
 
-test('measureAddedLines: TypeScript lines that Node erases are not run by loading the file', { skip: typeof nodeModule.stripTypeScriptTypes !== 'function' && 'this Node cannot run TypeScript' }, async () => {
+test('measureAddedLines: TypeScript lines that Node erases are not run by loading the file', { skip: !CAN_STRIP && 'this Node cannot run TypeScript' }, async () => {
   const root = mkdtempSync(join(tmpdir(), 'mergeproof-erased-'));
   const measure = (text) => {
     writeFileSync(join(root, 'm.mts'), text);
