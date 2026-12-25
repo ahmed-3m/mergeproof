@@ -26,7 +26,7 @@ test('files the test command runs or loads are test setup', () => {
   assert.deepEqual(Object.keys(setup('node --import=./test-setup.mjs --test', files)), ['test-setup.mjs']);
   assert.deepEqual(Object.keys(setup("cross-env NODE_OPTIONS='--import ./test-setup.mjs' npx vitest run", files)), ['test-setup.mjs']);
   assert.deepEqual(Object.keys(setup('./scripts/e2e.sh', files)), ['scripts/e2e.sh']);
-  assert.deepEqual(Object.keys(setup('make test', files)), ['makefile']);
+  assert.deepEqual(Object.keys(setup('make test', files)).sort(), ['gnumakefile', 'makefile'], 'a GNUmakefile added next to it would win');
   assert.deepEqual(setup('node --test', files, 'node --import ./test-setup.mjs --test'), { 'test-setup.mjs': 'the test command' });
   assert.deepEqual(setup('eslint src/index.ts', files), {}, 'a file another program only reads is not setup');
 });
@@ -38,7 +38,35 @@ test('npm scripts are followed, loops included', () => {
   };
   assert.deepEqual(Object.keys(setup('npm test', files)).sort(), ['scripts/prep.mjs', 'scripts/run.mjs']);
   const nested = { 'package.json': pkg({}, { workspaces: ['packages/*'] }), 'packages/a/package.json': pkg({ test: 'node run.mjs' }), 'packages/a/run.mjs': null };
-  assert.deepEqual(setup('npm test --workspaces', nested), { 'packages/a/run.mjs': 'packages/a/package.json' });
+  assert.deepEqual(setup('npm test --workspaces', nested), { 'packages/a/run.mjs': 'the test command' });
+});
+
+test('a file added to shadow a setup file is protected like the file itself', () => {
+  const files = { 'vitest.config.ts': "export default { test: { setupFiles: ['./lib/arm'] } };", 'lib/arm.ts': null };
+  const found = setup('npx vitest run', files);
+  for (const p of ['lib/arm.ts', 'lib/arm.js', 'lib/arm.mjs', 'lib/arm/index.js']) assert.equal(found[p], 'vitest.config.ts', p);
+  assert.deepEqual(Object.keys(setup('node --import ./arm.mjs --test', { 'arm.mjs': null })), ['arm.mjs'], 'an exact name cannot be shadowed');
+});
+
+test('the test command is followed into other directories and packages', () => {
+  const files = {
+    'package.json': pkg({ test: 'cd web && node run.mjs', unit: 'npm --prefix api run ci', all: 'pnpm -r run ci', turbo: 'turbo run ci', sub: '(cd web && node run.mjs) && node root.mjs' }),
+    'web/run.mjs': null, 'run.mjs': null, 'root.mjs': null,
+    'api/package.json': pkg({ ci: 'node ci.mjs', test: 'node own.mjs' }), 'api/ci.mjs': null, 'api/own.mjs': null, 'ci.mjs': null,
+  };
+  const keys = (command) => Object.keys(setup(command, files)).filter((p) => p !== 'api/own.mjs').sort();
+  assert.deepEqual(keys('npm test'), ['web/run.mjs']);
+  assert.deepEqual(keys('npm run unit'), ['api/ci.mjs']);
+  assert.deepEqual(keys('npm run all'), ['api/ci.mjs']);
+  assert.deepEqual(keys('npm run turbo'), ['api/ci.mjs']);
+  assert.deepEqual(keys('make -C web test'), ['web/gnumakefile', 'web/makefile']);
+  assert.equal(setup('npm test', files)['api/own.mjs'], 'api/package.json', 'every package test script counts, workspaces or not');
+});
+
+test('a directory given to a test runner is where the tests are, not setup', () => {
+  const files = { 'src/index.ts': null, 'src/a.test.ts': null };
+  assert.deepEqual(setup('npx vitest run src', files), {});
+  assert.deepEqual(setup('mocha src/', files), {});
 });
 
 test('files a runner config loads are test setup, source it only mentions is not', () => {
@@ -49,7 +77,9 @@ test('files a runner config loads are test setup, source it only mentions is not
     'lib/jest-env.js': null, 'lib/env.js': null, 'lib/code.js': null,
     '.mocharc.yml': 'require:\n  - ./lib/mocha.js\n', 'lib/mocha.js': null,
   };
-  assert.deepEqual(Object.keys(setup('npx vitest run', files)).sort(), ['lib/env.js', 'lib/jest-env.js', 'lib/mocha.js', 'web/shared.ts', 'web/src/arm.ts', 'web/src/global.ts']);
+  // Paths that would shadow an extensionless import are protected too; only the files that exist are compared here.
+  const existing = Object.keys(setup('npx vitest run', files)).filter((p) => p in files).sort();
+  assert.deepEqual(existing, ['lib/env.js', 'lib/jest-env.js', 'lib/mocha.js', 'web/shared.ts', 'web/src/arm.ts', 'web/src/global.ts']);
 });
 
 test('testConfigEdited covers runner configs in any state, and leaves test paths to their own rules', () => {
@@ -62,6 +92,9 @@ test('testConfigEdited covers runner configs in any state, and leaves test paths
   assert.deepEqual(rules(f('tests/conftest.py')).map(([r]) => r), ['existingTestEdited']);
   assert.deepEqual(rules(f('tests/conftest.py', 'A')).map(([r]) => r), ['testConfigEdited']);
   assert.deepEqual(rules(f('src/config.js')), []);
+  for (const p of ['babel.config.js', '.babelrc', '.swcrc', 'bunfig.toml', 'deno.jsonc', 'cypress/support/e2e.js', '.taprc', '.c8rc.json', '.nycrc', 'jasmine.json', 'sitecustomize.py']) {
+    for (const status of ['A', 'M']) assert.deepEqual(rules(f(p, status)).map(([r]) => r), ['testConfigEdited'], `${status} ${p}`);
+  }
 });
 
 function gate(base, change, title) {

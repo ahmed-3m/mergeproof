@@ -34,7 +34,7 @@ export function summarize(events, ledger = null, { minN = 5 } = {}) {
   }
   return [...buckets.values()].map((b) => {
     // Why a run went to a human — kept separate, because a tamper run and a
-    // mere human-only hold say opposite things about the agent.
+    // mere hold (a human-only path, or a refactor the tests do not run) say opposite things about the agent.
     const humanReasons = { tamper: 0, humanOnly: 0, untrusted: 0, other: 0 };
     for (const e of b.events.filter((x) => x.verdict === 'HUMAN')) {
       if ((e.tamperRules ?? []).length > 0) humanReasons.tamper++;

@@ -285,7 +285,8 @@ function resolveTestFileArgs(repoRoot, templateArgs, file) {
 // `testUser` ({ user, home }, from check --test-user) runs the command as that
 // unprivileged OS user through sudo; see sandbox.mjs. `covDir`, when set, is
 // handed to the child as NODE_V8_COVERAGE so a full-suite run leaves V8
-// coverage JSON behind for the diff-coverage proof (proof.minDiffCoverage).
+// coverage JSON behind for the coverage rules (proof.minDiffCoverage and
+// proof.minRefactorCoverage).
 function run(cwd, bin, args, timeoutSec, testUser, covDir = null) {
   const env = cleanEnv();
   if (covDir) env.NODE_V8_COVERAGE = covDir;

@@ -17,6 +17,8 @@ const SAMPLE_PARAMS = {
   CI_RED: {},
   REFACTOR_CHANGES_TESTS: {},
   DIFF_UNCOVERED: { pct: 42, minPct: 80 },
+  REFACTOR_UNCOVERED: { pct: 42, minPct: 80 },
+  REFACTOR_UNMEASURED: {},
 };
 
 test('REASON_CODES is the frozen list of weak-proof codes', () => {
@@ -33,6 +35,8 @@ test('REASON_CODES is the frozen list of weak-proof codes', () => {
     'CI_RED',
     'REFACTOR_CHANGES_TESTS',
     'DIFF_UNCOVERED',
+    'REFACTOR_UNCOVERED',
+    'REFACTOR_UNMEASURED',
   ]);
 });
 
@@ -49,6 +53,8 @@ test('every code declares exactly the parameters it takes', () => {
     CI_RED: [],
     REFACTOR_CHANGES_TESTS: [],
     DIFF_UNCOVERED: ['pct', 'minPct'],
+    REFACTOR_UNCOVERED: ['pct', 'minPct'],
+    REFACTOR_UNMEASURED: [],
   });
   for (const params of Object.values(REASON_PARAMS)) assert.ok(Object.isFrozen(params));
 });
@@ -65,6 +71,8 @@ test('renderReason renders each code to the exact note text prove prints', () =>
   assert.equal(renderReason({ code: 'CI_RED' }), 'CI is red');
   assert.equal(renderReason({ code: 'REFACTOR_CHANGES_TESTS' }), 'a refactor must not change test files');
   assert.equal(renderReason({ code: 'DIFF_UNCOVERED', pct: 42, minPct: 80 }), 'diff line coverage is 42% (needs 80%)');
+  assert.equal(renderReason({ code: 'REFACTOR_UNCOVERED', pct: 42, minPct: 80 }), 'existing tests run 42% of the added lines (needs 80%)');
+  assert.equal(renderReason('REFACTOR_UNMEASURED'), 'could not measure whether existing tests run the added lines');
 });
 
 test('every code in REASON_CODES renders', () => {

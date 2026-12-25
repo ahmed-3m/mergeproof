@@ -40,7 +40,7 @@ Because the gate uses plain, deterministic code instead of an LLM, the agent bei
    - existing tests edited, renamed or deleted, or new skip markers (`.skip`, `.only`, …)
    - test runner configs or setup files added, edited or removed (`vitest.config.*`, `conftest.py`, …)
    - edits to agent instructions (`AGENTS.md`, `CLAUDE.md`, …)
-   - a label or commit prefix that disagrees with the paths
+   - a label or commit prefix that disagrees with the paths (a `feat:` or `fix:` with code but no test is a `RETRY` instead)
    - a diff over 300 lines (manifests and lockfiles not counted)
    - unsafe file names, or a suite that runs fewer test cases than before
 3. **Prove.** Each kind has its own proof, run in fresh worktrees:
@@ -48,7 +48,7 @@ Because the gate uses plain, deterministic code instead of an LLM, the agent bei
    | Kind | Proof |
    |---|---|
    | feature, bugfix | each new test asserts something, fails on base (2 runs) and passes on head (3 runs) |
-   | refactor | full suite green on base and head; test count does not drop |
+   | refactor | full suite green on base and head; test count does not drop. To merge on its own, existing tests must also run 80% of the added lines |
    | docs | nothing to run |
    | deps | never merges on its own |
 
@@ -61,8 +61,11 @@ Because the gate uses plain, deterministic code instead of an LLM, the agent bei
    | weak proof (e.g. the new test already passes on base) | `RETRY` |
    | impossible proof (suite red on base) | `HUMAN` |
    | touches a `paths.humanOnly` path | `HUMAN` |
+   | refactor whose added lines the tests do not run, or that cannot be measured | `HUMAN` |
    | kind not yet trusted for this agent and model | `HUMAN` |
    | otherwise | `MERGE` |
+
+Coverage can be measured for JavaScript and TypeScript that Node runs directly, as `node --test` does. Vitest, tsx and other runners that transform the code first, every other language, and config, data and style files (JSON, YAML, CSS, a Dockerfile, …) cannot be measured, so a refactor or chore that touches them goes to a human. `"proof": { "minRefactorCoverage": 0 }` turns the rule off.
 
 Full rules: [docs/architecture.md](docs/architecture.md).
 

@@ -35,6 +35,8 @@
       "src/decide.mjs",
       "src/prove.mjs",
       "src/assertions.mjs",
+      "src/coverage.mjs",
+      "src/inspect.mjs",
       "src/testsetup.mjs",
       "src/ledger.mjs",
       "src/verdictfile.mjs",

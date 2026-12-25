@@ -8,7 +8,10 @@ import { renderReason } from './reasons.mjs';
 //                    and pass on head (headPassRuns/headPassRuns), each asserts something, and the counted
 //                    test cases must not drop (testCountDropped)
 //   refactor         zero test-file changes; full suite green on base and head,
-//                    and the counted test cases must not drop (testCountDropped)
+//                    and the counted test cases must not drop (testCountDropped). A change that
+//                    claims to be a feature or fix but has no test is NO_NEW_TEST instead.
+//                    Whether those tests run the added lines (minRefactorCoverage) is not
+//                    part of the proof: evaluate() holds the PR for a human on it
 //   docs             only docs paths changed
 //   deps             only manifests and lockfiles changed (never auto-merged, so no tests run)
 // Every kind also needs CI green. Without a CI result (local preflight, or a repo
@@ -23,6 +26,7 @@ import { renderReason } from './reasons.mjs';
 // ctx: {
 //   files: [{ path, status }], config,
 //   addedLines?: { [testPath]: string[] },  content of the added test files; without it the assertion scan is skipped
+//   missingTest?: boolean,  a refactor by its paths that claims to be a feature or fix (tamper.mjs)
 //   ci: 'green' | 'red' | 'pending' | 'none' | null,
 //   runBase(files | null) => { passed: string[], failed: string[], count?: number|null },  null = full suite
 //   runHead(files | null) => { passed: string[], failed: string[], count?: number|null, coverageRatio?: number },
@@ -192,6 +196,7 @@ export function proveChange(kind, ctx) {
     }
     case 'refactor': {
       if (b.tests.length > 0) return result([failReason({ code: 'REFACTOR_CHANGES_TESTS' })]);
+      if (ctx.missingTest) return result([failReason({ code: 'NO_NEW_TEST' })]);
       const base = ctx.runBase(null);
       if (base.failed.length > 0) {
         return result([failReason({ code: 'SUITE_RED_ON_BASE' })], { blocked: true, ranTests: true });

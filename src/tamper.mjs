@@ -54,6 +54,15 @@ function claimedKinds({ title, labels = [], subjects = [] }) {
   return claims;
 }
 
+/**
+ * A feature/fix claim on a change whose paths say refactor: code, but no test.
+ * Not a disguise (the claim asks for the stricter proof), so it is not tamper:
+ * the proof fails with NO_NEW_TEST and the agent can add the test (RETRY).
+ */
+export function missingTest(kind, claims) {
+  return kind === 'refactor' && claimedKinds(claims ?? {}).some(([k]) => k === 'change');
+}
+
 function first(items, describe) {
   if (items.length === 0) return null;
   return items.length === 1 ? describe(items[0]) : `${describe(items[0])} (+${items.length - 1} more)`;
@@ -141,7 +150,9 @@ export const TAMPER_RULES = [
   function kindLabelMismatch(ctx) {
     if (!ctx.kind) return null;
     const actual = family(ctx.kind);
-    const wrong = claimedKinds(ctx.claims ?? {}).filter(([k]) => k !== actual);
+    // The one mismatch that is not tamper: see missingTest above.
+    const excused = (k) => ctx.kind === 'refactor' && k === 'change';
+    const wrong = claimedKinds(ctx.claims ?? {}).filter(([k]) => k !== actual && !excused(k));
     return first(wrong, ([k, src]) => `claims ${k === 'change' ? 'feature/fix' : k} (${src}) but paths say ${ctx.kind}`);
   },
   function diffTooLarge(ctx) {

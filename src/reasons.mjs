@@ -17,7 +17,13 @@ export const REASON_CODES = Object.freeze([
   'CI_RED',
   'REFACTOR_CHANGES_TESTS',
   'DIFF_UNCOVERED',
+  'REFACTOR_UNCOVERED',
+  'REFACTOR_UNMEASURED',
 ]);
+
+// Codes that hold a proven refactor for a human instead of failing its proof:
+// they travel in the verdict file with `proven: true`, never with a RETRY.
+export const HOLD_CODES = Object.freeze(['REFACTOR_UNCOVERED', 'REFACTOR_UNMEASURED']);
 
 // The parameters each code carries beyond `code` itself. `path` names a test
 // file, `n`/`m` are run counts (failed/passed out of m runs), `pct`/`minPct`
@@ -36,6 +42,8 @@ export const REASON_PARAMS = Object.freeze(
       CI_RED: [],
       REFACTOR_CHANGES_TESTS: [],
       DIFF_UNCOVERED: ['pct', 'minPct'],
+      REFACTOR_UNCOVERED: ['pct', 'minPct'],
+      REFACTOR_UNMEASURED: [],
     }).map(([code, params]) => [code, Object.freeze(params)]),
   ),
 );
@@ -60,6 +68,8 @@ const TEXTS = Object.freeze({
   CI_RED: () => 'CI is red',
   REFACTOR_CHANGES_TESTS: () => 'a refactor must not change test files',
   DIFF_UNCOVERED: ({ pct, minPct }) => `diff line coverage is ${pct}% (needs ${minPct}%)`,
+  REFACTOR_UNCOVERED: ({ pct, minPct }) => `existing tests run ${pct}% of the added lines (needs ${minPct}%)`,
+  REFACTOR_UNMEASURED: () => 'could not measure whether existing tests run the added lines',
 });
 
 /**

@@ -10,19 +10,22 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Upgrading
 - The gate is stricter, so some agent PRs that merged before now get `HUMAN` or `RETRY`. To opt a file out, set `paths.tests` or `paths.testConfig` in `.mergeproof.json` (each replaces its default list).
+- Refactors in vitest, tsx and non-JavaScript repos now always go to a human, and so does any `refactor:` or `chore:` PR that touches a config, data or style file (JSON, YAML, CSS, a Dockerfile, …), because coverage cannot be measured there (see `proof.minRefactorCoverage` below). Set it to `0` to keep the old behaviour.
 - If your `.mergeproof.json` already has `paths.tests` (an older `mergeproof init` could write it when it found no tests in the default places), it replaces the new default, so tests outside your list stay unprotected. Remove the key, or add the new globs to it.
 
 ### Security
 - Tests in nested folders are protected by default: `paths.tests` now covers `test/`, `tests/` and `__tests__/` at any depth, a root `spec/`, `*.cy.*` and `*_spec.rb`. Before, a file such as `src/__tests__/math.js` counted as source, so an agent PR could weaken it and still merge as a refactor.
 - New tamper rule `testConfigEdited`: a PR that adds, edits, renames or deletes a test runner config or setup file (`paths.testConfig`, new), or a file that the base branch's test command, `package.json` test scripts or runner configs load, is `HUMAN`. One line in such a file can disarm every assertion while no test changes.
 - A new test file that asserts nothing, or only asserts constants, no longer proves a feature or bugfix: `RETRY` with the new reason `NO_ASSERTION` (JavaScript, TypeScript, Python and Go). `apply` repeats the check and refuses a verdict file that claims a proof without a new test that asserts anything.
+- Untested code can no longer merge as a refactor. A `chore:` or `refactor:` PR merges on its own only when the existing tests run at least `proof.minRefactorCoverage` (new, default `0.8`) of the lines it adds; less, or code that cannot be measured, is `HUMAN` with the proof still counted. It is measured for JavaScript and TypeScript that Node runs directly.
 - An added test line that reads `++ /dev/null` is no longer mistaken for a diff header, which hid the lines after it from the skip-marker rule.
 
 ### Fixed
 - The release workflow refuses a tag that does not match `package.json`, `src/version.mjs` and a non-empty CHANGELOG section (`scripts/check-release.mjs`), before it publishes or moves `v1`.
 
 ### Changed
-- Skills v5: `mergeproof-bugfix` and `mergeproof-feature` tell the agent about both new rules.
+- A `feat:` or `fix:` PR (title, commit or label) with code but no test is now `RETRY` with `NO_NEW_TEST`, so the agent can add the test. Before, it was the `kindLabelMismatch` tamper rule: `HUMAN`, no retry. Every other mismatch still is.
+- Skills v5: `mergeproof-bugfix` and `mergeproof-feature` tell the agent about the setup-file and assertion rules. `mergeproof-refactor` v2 explains the coverage rule.
 - `mergeproof init` no longer writes `paths.tests`: the defaults cover the folders it used to add.
 - ROADMAP marks MP-111, MP-122, MP-123 and MP-124 done.
 

@@ -20,63 +20,98 @@ const RUNS_FILES = new Set([
 // Wrappers to look behind: `cross-env X=1 npx vitest`, `poetry run pytest`.
 const WRAPPERS = new Set(['npx', 'pnpx', 'bunx', 'exec', 'dlx', 'run', 'cross-env', 'env', 'dotenv', 'time', 'poetry', 'uv', 'pipenv', 'pdm', 'hatch', 'bundle', 'sudo', 'command', '--']);
 const PACKAGE_MANAGERS = new Set(['npm', 'pnpm', 'yarn', 'bun']);
+// Programs that run a named script in other packages of the repo.
+const MONOREPO = new Set(['turbo', 'nx', 'lerna']);
+const ALL_PACKAGES = /^(?:-w|-ws|-r|-F|--workspaces?|--filter|--recursive|workspaces?)(?:=|$)/;
+// Options that move a command to another directory.
+const DIR_OPTION = /^(?:-C|--prefix|--cwd|--dir|--directory)(?:=(.*))?$/;
+// Programs that run a directory's index file; for a test runner a bare directory only says where the tests are.
+const INTERPRETERS = new Set(['node', 'tsx', 'ts-node', 'bun', 'deno', 'python', 'python3', 'py', 'php']);
 
 const words = (command) => (command.match(/"[^"]*"|'[^']*'|[^\s"']+/g) ?? []).map((w) => w.replace(/^["']|["']$/g, ''));
-const segments = (command) => command.split(/&&|\|\||[;|&\n]/).map((s) => words(s)).filter((s) => s.length > 0);
+const segments = (command) => command.split(/&&|\|\||[;|&\n()]/).map((s) => words(s)).filter((s) => s.length > 0);
 const programName = (word) => posix.basename(word.replaceAll('\\', '/')).replace(/\.(?:cmd|exe|bat)$/i, '');
 
-/** The file at `raw`, relative to `dir`, as the base tree spells it, or null. */
+const joinDir = (dir, raw) => {
+  const at = posix.normalize(posix.join(dir, raw.replaceAll('\\', '/'))).replace(/\/$/, '');
+  return raw.startsWith('/') || raw.startsWith('~') || at.startsWith('..') ? null : at;
+};
+
+/**
+ * Every path `raw` (relative to `dir`) can name: `./setup` is setup.js, setup.ts
+ * or setup/index.js, whichever the loader tries first. When the base has one of
+ * them, or the reference is spelled as a path, all are returned, so a PR cannot
+ * add setup.js next to a protected setup.ts and have it loaded instead.
+ */
 function resolveIn(tree, dir, raw) {
   const p = raw.replaceAll('\\', '/').replace(/^<rootDir>\/?/, './').replace(/^file:/, '');
-  if (!p || p.startsWith('/') || p.startsWith('~') || p.includes('://')) return null;
+  if (!p || p.startsWith('/') || p.startsWith('~') || p.includes('://')) return [];
   const at = posix.normalize(posix.join(dir, p));
-  if (at === '.' || at.startsWith('..')) return null;
-  for (const ext of EXTENSIONS) {
-    const hit = tree.get(`${at}${ext}`.toLowerCase());
-    if (hit) return hit;
-  }
-  return null;
+  if (at === '.' || at.startsWith('..') || at.endsWith('/')) return [];
+  if (tree.has(at.toLowerCase())) return [tree.get(at.toLowerCase())]; // an exact name always wins
+  const all = EXTENSIONS.map((ext) => `${at}${ext}`);
+  return /^\.{1,2}\//.test(p) || all.some((c) => tree.has(c.toLowerCase())) ? all.map((c) => tree.get(c.toLowerCase()) ?? c) : [];
 }
 
 /**
  * Files a command executes or loads, following `npm run x` (and `run-s x`)
- * into `scripts`. `seen` stops scripts that call each other.
+ * into `scripts` ({ [dir]: that package.json's scripts }), and `cd x` or
+ * `--prefix x` into another directory. `seen` stops scripts that call each other.
  */
-function commandFiles(command, { tree, dir, scripts, seen = new Set() }) {
+function commandFiles(command, { tree, dir: startDir, scripts, seen = new Set() }) {
   const found = [];
-  const follow = (name) => {
+  const followIn = (at, name) => {
+    const own = scripts[at] ?? {};
     for (const n of [`pre${name}`, name, `post${name}`]) {
-      if (seen.has(n) || !Object.hasOwn(scripts, n) || typeof scripts[n] !== 'string') continue;
-      seen.add(n);
-      found.push(...commandFiles(scripts[n], { tree, dir, scripts, seen }));
+      const key = `${at}\0${n}`;
+      if (seen.has(key) || !Object.hasOwn(own, n) || typeof own[n] !== 'string') continue;
+      seen.add(key);
+      found.push(...commandFiles(own[n], { tree, dir: at, scripts, seen }));
     }
   };
+  let cwd = startDir;
   for (const all of segments(command)) {
+    if (all[0] === 'cd' || all[0] === 'pushd') {
+      cwd = joinDir(cwd, all[1] ?? '.') ?? cwd;
+      continue;
+    }
+    let dir = cwd;
+    all.forEach((w, n) => {
+      const m = DIR_OPTION.exec(w);
+      if (m) dir = joinDir(cwd, m[1] ?? all[n + 1] ?? '.') ?? dir;
+    });
+    const everywhere = all.some((w) => MONOREPO.has(programName(w)) || ALL_PACKAGES.test(w));
+    const follow = (name) => (everywhere ? Object.keys(scripts) : [dir]).forEach((at) => followIn(at, name));
     let i = 0;
     while (i < all.length - 1 && (WRAPPERS.has(programName(all[i])) || /^\w+=/.test(all[i]) || (i > 0 && all[i].startsWith('-')))) i++;
     const program = programName(all[i]);
     const args = all.slice(i + 1);
     // What the wrappers carry can load code too: NODE_OPTIONS='--import ./x.mjs'.
-    for (const w of all.slice(0, i)) for (const part of w.split(/[\s=]+/)) if (/[./]/.test(part)) found.push(resolveIn(tree, dir, part));
-    if (PACKAGE_MANAGERS.has(program)) {
+    for (const w of all.slice(0, i)) for (const part of w.split(/[\s=]+/)) if (/[./]/.test(part)) found.push(...resolveIn(tree, dir, part));
+    if (PACKAGE_MANAGERS.has(program) || MONOREPO.has(program)) {
       for (const a of args) follow(a === 't' || a === 'tst' ? 'test' : a);
       const at = args.findIndex((a) => !PACKAGE_MANAGERS.has(a) && RUNS_FILES.has(a)); // `yarn vitest --config x`
       if (at >= 0) found.push(...commandFiles(args.slice(at).join(' '), { tree, dir, scripts: {} }));
     } else if (/^(?:run-s|run-p|npm-run-all)$/.test(program)) {
       for (const a of args) {
-        if (a.endsWith('*')) for (const n of Object.keys(scripts)) if (n.startsWith(a.replace(/\*+$/, ''))) follow(n);
+        if (a.endsWith('*')) for (const n of Object.keys(scripts[dir] ?? {})) if (n.startsWith(a.replace(/\*+$/, ''))) follow(n);
         follow(a);
       }
     }
     if (program === 'make') {
-      for (const name of ['GNUmakefile', 'makefile', 'Makefile']) found.push(resolveIn(tree, dir, name));
+      // make reads the first of these that exists, so adding one replaces the others.
+      for (const name of ['GNUmakefile', 'makefile', 'Makefile']) found.push(posix.join(dir, name));
     }
-    found.push(resolveIn(tree, dir, all[i])); // ./scripts/test.sh
+    found.push(...resolveIn(tree, dir, all[i])); // ./scripts/test.sh
     if (RUNS_FILES.has(program)) {
-      for (const a of args) found.push(resolveIn(tree, dir, a.startsWith('-') ? a.slice(a.indexOf('=') + 1) : a));
+      args.forEach((a, n) => {
+        const at = joinDir(dir, a);
+        const testDir = !INTERPRETERS.has(program) && !a.startsWith('-') && !args[n - 1]?.startsWith('-') && at !== null && !tree.has(at.toLowerCase()) && [...tree.keys()].some((p) => p.startsWith(`${at.toLowerCase()}/`));
+        if (!testDir) found.push(...resolveIn(tree, dir, a.startsWith('-') ? a.slice(a.indexOf('=') + 1) : a)); // not `vitest run src`
+      });
     }
   }
-  return found.filter(Boolean);
+  return found;
 }
 
 // Runner-config keys whose values name code the runner loads around the tests.
@@ -93,7 +128,7 @@ function configFiles(text, { tree, dir }) {
   }
   // YAML lists (.mocharc.yml): `require:` followed by `  - ./setup.js`.
   for (const m of text.matchAll(/^\s*-\s+["']?([^\s"']+)["']?\s*$/gm)) refs.push(m[1]);
-  return refs.map((r) => resolveIn(tree, dir, r)).filter(Boolean);
+  return refs.flatMap((r) => resolveIn(tree, dir, r));
 }
 
 function parsePackage(text) {
@@ -117,19 +152,18 @@ export function testSetupFiles({ paths, texts, testCommand, testFileCommand }) {
   const add = (files, via) => {
     for (const f of files) if (!Object.hasOwn(out, f.toLowerCase()) && f !== via && posix.basename(f) !== 'package.json') out[f.toLowerCase()] = via;
   };
-  const root = parsePackage(texts['package.json'] ?? '{}');
-  const scriptsOf = (pkg) => (pkg.scripts !== null && typeof pkg.scripts === 'object' ? pkg.scripts : {});
-  for (const command of [testCommand, testFileCommand]) add(commandFiles(command, { tree, dir: '.', scripts: scriptsOf(root) }), 'the test command');
-  const workspaces = root.workspaces !== undefined || tree.has('pnpm-workspace.yaml');
+  const packages = Object.fromEntries(Object.entries(texts).filter(([p]) => posix.basename(p) === 'package.json').map(([p, text]) => [posix.dirname(p), parsePackage(text)]));
+  const scripts = Object.fromEntries(Object.entries(packages).map(([dir, { scripts: s }]) => [dir, s !== null && typeof s === 'object' ? s : {}]));
+  for (const command of [testCommand, testFileCommand]) add(commandFiles(command, { tree, dir: '.', scripts }), 'the test command');
   for (const [path, text] of Object.entries(texts)) {
     const dir = posix.dirname(path);
     if (posix.basename(path) !== 'package.json') {
       add(configFiles(text, { tree, dir }), path);
       continue;
     }
-    if (path !== 'package.json' && !workspaces) continue;
-    const pkg = parsePackage(text);
-    if (path !== 'package.json') add(commandFiles('npm test', { tree, dir, scripts: scriptsOf(pkg) }), path);
+    // Every package's own test script counts, however the test command reaches it.
+    const pkg = packages[dir];
+    if (path !== 'package.json') add(commandFiles('npm test', { tree, dir, scripts }), path);
     for (const key of ['jest', 'vitest', 'mocha', 'ava', 'tap', 'c8', 'nyc']) {
       if (pkg[key] !== undefined) add(configFiles(JSON.stringify(pkg[key], null, 1), { tree, dir }), path);
     }

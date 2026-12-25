@@ -3,7 +3,8 @@ import { isAbsolute, join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 // Diff-line coverage for Node repos, with zero dependencies (PROTOTYPE.md
-// constraint 1). `proof.minDiffCoverage` turns it on; the pieces:
+// constraint 1). `proof.minDiffCoverage` and `proof.minRefactorCoverage`
+// use it; the pieces:
 //
 //   addedLineNumbers   a unified diff (git.diff, -U0 or with context) → the
 //                      1-based head line numbers each file gained
@@ -13,6 +14,11 @@ import { fileURLToPath } from 'node:url';
 //   computeDiffCoverage  the two above + the PR's changed source files →
 //                      { total, covered, ratio } over the ADDED executable
 //                      lines only
+//
+//   measureAddedLines   the same share for refactors (proof.minRefactorCoverage),
+//                      stricter: data that does not fit the file on disk is
+//                      not used, and a line that starts a never-called
+//                      function does not count as run
 //
 // Everything here is in the gate's import closure, so it may only use
 // relative and node: imports, and it never runs PR code: it reads files the
@@ -168,6 +174,28 @@ function coveredInScript(script, text) {
   return covered;
 }
 
+/** Source files whose execution V8 can report. */
+export const MEASURABLE = /\.[cm]?[jt]sx?$/;
+
+// Did V8 run this very text? vitest, tsx and other transforms run a rewritten
+// copy under the original URL, whose offsets mean nothing in the file on disk.
+// The module's own range spans the whole script, so its end gives the length
+// away. Node's own type stripping keeps every offset and appends a sourceURL
+// comment of known length.
+function ranAsWritten(script, text) {
+  let end = -1;
+  for (const fn of script?.functions ?? []) for (const r of fn?.ranges ?? []) if (r?.startOffset === 0) end = Math.max(end, r.endOffset);
+  return end === text.length || (/\.[cm]?ts$/.test(script.url) && end === text.length + `\n\n//# sourceURL=${script.url}`.length);
+}
+
+// Lines on which a function that never ran begins. `export const f = () => x`
+// does execute on import, but nothing the function does was tested.
+function uncalledFunctionLines(script, text) {
+  const spans = lineSpans(text);
+  const starts = (script?.functions ?? []).map((fn) => fn?.ranges?.[0]).filter((r) => r?.count === 0).map((r) => r.startOffset);
+  return new Set(starts.map((at) => spans.findIndex(([ls, le]) => at >= ls && at <= le) + 1));
+}
+
 // A repo-relative POSIX path for a V8 script URL, or null: `node:` internals,
 // node_modules, and anything outside repoRoot never count. Both sides are
 // realpathed before comparing: Node's ESM loader resolves a module's real
@@ -218,9 +246,11 @@ function realRoot(repoRoot) {
  * any process counts.
  * @param {Array<object>} v8JsonObjects parsed V8 coverage JSON blobs
  * @param {string} repoRoot the tree the tests ran in (files are read from it)
+ * @param {{ inexact?: Set<string> }} [strict] measureAddedLines' stricter
+ *   reading; the paths whose data was not usable are added to `inexact`
  * @returns {Record<string, { covered: Set<number>, executable: Set<number> }>}
  */
-export function coveredLinesFromV8(v8JsonObjects, repoRoot) {
+export function coveredLinesFromV8(v8JsonObjects, repoRoot, { inexact = null } = {}) {
   const files = new Map();
   const realBase = realRoot(repoRoot);
   for (const blob of v8JsonObjects ?? []) {
@@ -229,6 +259,11 @@ export function coveredLinesFromV8(v8JsonObjects, repoRoot) {
       if (!path) continue;
       const text = readSource(join(repoRoot, path));
       if (text === null) continue;
+      if (inexact && !ranAsWritten(script, text)) {
+        inexact.add(path);
+        continue;
+      }
+      const uncalled = inexact ? uncalledFunctionLines(script, text) : null;
       let entry = files.get(path);
       if (!entry) {
         entry = { covered: new Set(), executable: executableLineNumbers(text) };
@@ -237,7 +272,7 @@ export function coveredLinesFromV8(v8JsonObjects, repoRoot) {
       // Only executable lines can be "covered": blank, comment and lone-brace
       // lines ride along on whatever outer range contains them.
       for (const line of coveredInScript(script, text)) {
-        if (entry.executable.has(line)) entry.covered.add(line);
+        if (entry.executable.has(line) && !uncalled?.has(line)) entry.covered.add(line);
       }
     }
   }
@@ -257,7 +292,10 @@ export function coveredLinesFromV8(v8JsonObjects, repoRoot) {
  *   when nothing executable was added.
  */
 export function computeDiffCoverage({ addedLinesByFile, sourceFiles, v8Coverage, repoRoot }) {
-  const loaded = coveredLinesFromV8(v8Coverage, repoRoot);
+  return countAdded(coveredLinesFromV8(v8Coverage, repoRoot), { addedLinesByFile, sourceFiles, repoRoot });
+}
+
+function countAdded(loaded, { addedLinesByFile, sourceFiles, repoRoot }) {
   let total = 0;
   let covered = 0;
   for (const file of sourceFiles ?? []) {
@@ -274,4 +312,32 @@ export function computeDiffCoverage({ addedLinesByFile, sourceFiles, v8Coverage,
     }
   }
   return { total, covered, ratio: total === 0 ? 1 : covered / total };
+}
+
+/**
+ * computeDiffCoverage for refactors (proof.minRefactorCoverage), plus whether
+ * the answer can be trusted. Not measured: no usable data at all (a runner
+ * that is not Node, or one that transforms every file), or a changed file that
+ * only ran transformed. A changed file nothing loaded is measured, at 0%.
+ * @returns {{ total: number, covered: number, ratio: number, measured: boolean }}
+ */
+export function measureAddedLines({ addedLinesByFile, sourceFiles, v8Coverage, repoRoot }) {
+  const inexact = new Set();
+  const loaded = coveredLinesFromV8(v8Coverage, repoRoot, { inexact });
+  const counted = countAdded(loaded, { addedLinesByFile, sourceFiles, repoRoot });
+  const blind = Object.keys(loaded).length === 0 || (sourceFiles ?? []).some((f) => inexact.has(f) && !loaded[f] && addedLinesByFile?.[f]?.length > 0);
+  return { ...counted, measured: counted.total === 0 || !blind };
+}
+
+/** A minimum share as the whole percentage shown to people; a ratio below it always floors to less. */
+export const minPercent = (min) => Math.ceil(min * 100 - 1e-9);
+
+/**
+ * Why a proven refactor still needs a human, or null. `seen` is what
+ * measureAddedLines returned; nothing at all counts as not measured.
+ */
+export function refactorHold(seen, min) {
+  if (!(min > 0) || seen?.total === 0) return null;
+  if (!seen?.measured) return { code: 'REFACTOR_UNMEASURED' };
+  return seen.ratio < min ? { code: 'REFACTOR_UNCOVERED', pct: Math.floor(seen.ratio * 100), minPct: minPercent(min) } : null;
 }

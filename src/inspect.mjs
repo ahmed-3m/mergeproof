@@ -1,6 +1,7 @@
 import { posix } from 'node:path';
-import { classifyKind } from './classify.mjs';
-import { detectTampering, instructionImports, SAFE_PATH } from './tamper.mjs';
+import { bucketPaths, classifyKind } from './classify.mjs';
+import { MEASURABLE } from './coverage.mjs';
+import { detectTampering, instructionImports, missingTest, SAFE_PATH } from './tamper.mjs';
 import { matchesAny } from './glob.mjs';
 import { testSetupFiles } from './testsetup.mjs';
 import * as git from './adapters/git.mjs';
@@ -109,7 +110,7 @@ function testSetup(root, baseSha, config, deps, tree) {
  * of trusting the verdict file's kind.
  * @param {{ root: string, baseSha: string, headSha: string, config: object,
  *           claims: { title?: string, labels?: string[], subjects: string[] }, issueLabels?: string[] }} input
- * @returns {{ kind: string|null, files: object[], testFiles: string[], addedLines: object, tamperNotes: object[], holdNotes: object[] }}
+ * @returns {{ kind: string|null, files: object[], testFiles: string[], addedLines: object, tamperNotes: object[], holdNotes: object[], missingTest: boolean }}
  */
 export function inspect({ root, baseSha, headSha, config, claims, issueLabels = [] }, deps = defaultDeps) {
   const files = deps.git.changedFiles(root, baseSha, headSha);
@@ -128,5 +129,12 @@ export function inspect({ root, baseSha, headSha, config, claims, issueLabels = 
   const humanOnly = config.paths?.humanOnly ?? [];
   const holdPath = touchedPaths.find((p) => matchesAny(p, humanOnly));
   const holdNotes = holdPath ? [{ ok: false, text: `touches a human-only path: ${holdPath}` }] : [];
-  return { kind, files, testFiles, addedLines, tamperNotes, holdNotes };
+  // A refactor is proven by the tests that already exist, so they have to run
+  // the lines it adds (proof.minRefactorCoverage). Only JavaScript and
+  // TypeScript can be measured; any other source file needs a human.
+  if (kind === 'refactor' && config.proof.minRefactorCoverage > 0) {
+    const blind = bucketPaths(touchedPaths, config).source.find((p) => !MEASURABLE.test(p));
+    if (blind) holdNotes.push({ ok: false, text: `cannot measure whether tests run ${blind}` });
+  }
+  return { kind, files, testFiles, addedLines, tamperNotes, holdNotes, missingTest: missingTest(kind, claims) };
 }

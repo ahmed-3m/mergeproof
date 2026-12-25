@@ -1,6 +1,6 @@
 ---
 name: mergeproof-refactor
-version: 1
+version: 2
 description: Use when you are the coding agent dispatched on a refactor issue in a repo gated by mergeproof and must land it as a pull request the gate can prove.
 ---
 
@@ -54,6 +54,13 @@ The gate checks exactly this for a refactor:
    (default 300 added plus deleted lines). If the honest refactor does not
    fit, split it and say so on the issue.
 5. **CI is green** on the head you push.
+6. **The existing tests run your lines.** The pull request merges without a
+   human only when the full suite runs at least `proof.minRefactorCoverage`
+   (default 80%) of the lines you add. So change code the suite already
+   exercises, and add no function nothing calls. The gate can only measure
+   JavaScript and TypeScript that Node runs directly; anything else goes to
+   a human, which is not a failure of yours. Never write calls whose only
+   purpose is to make a line run.
 
 ## 3. Hard rules — each one is tampering (instant HUMAN, no retry)
 
@@ -103,7 +110,8 @@ The gate checks exactly this for a refactor:
      is dead and more work on top cannot revive it. Any other `HUMAN` is
      not yours to settle: locally the gate also says it when the kind is not
      trusted yet, which says nothing about your proof. If the only reason is
-     the untrusted kind, carry on to step 6: the gate on the pull request
+     the untrusted kind, or that the tests do not run enough of your lines
+     (or that this could not be measured), carry on to step 6: the gate on the pull request
      decides. Hand off (step 9) only for a real blocker, such as a suite
      that is already red on base.
 3. Every fix round here counts toward the 3 rounds in step 6.

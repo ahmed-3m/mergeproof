@@ -8,7 +8,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { addedLineNumbers, coveredLinesFromV8, computeDiffCoverage } from '../src/coverage.mjs';
+import { addedLineNumbers, coveredLinesFromV8, computeDiffCoverage, measureAddedLines, minPercent, refactorHold } from '../src/coverage.mjs';
 import { createRepo, testFile, FIXED_MATH, BASE_FILES } from './fixtures/repo.mjs';
 import { evaluate, defaultDeps } from '../src/commands/check.mjs';
 import { parseConfig } from '../src/config.mjs';
@@ -311,9 +311,9 @@ test('honest changes whose tests execute the new code still merge', () => {
   }
 });
 
-test('minDiffCoverage is off by default: the pre-registered scenarios behave identically', () => {
-  // The demo ledger trusts refactor; an uncalled function is no proof failure
-  // unless the repo opted into the coverage floor.
+test('minDiffCoverage is off by default: an uncalled function never fails a proof, minRefactorCoverage holds it', () => {
+  // The demo ledger trusts refactor. Without the diff floor the proof holds,
+  // so this is a human's call (HUMAN), not the agent's to redo (RETRY).
   const repo = createRepo();
   try {
     const baseSha = repo.git(['rev-parse', 'HEAD']);
@@ -328,9 +328,105 @@ test('minDiffCoverage is off by default: the pre-registered scenarios behave ide
       },
       defaultDeps,
     );
-    assert.equal(result.verdict.verdict, 'MERGE', JSON.stringify(result.verdict));
+    assert.equal(result.verdict.verdict, 'HUMAN', JSON.stringify(result.verdict));
+    assert.equal(result.verdict.notes[0].text, 'existing tests run 0% of the added lines (needs 80%)');
+    assert.deepEqual(result.proof.reasons, []);
     assert.equal(result.proof.ok, true);
   } finally {
     repo.cleanup();
+  }
+});
+
+// --- proof.minRefactorCoverage: existing tests must run what a refactor adds ---
+
+function measure(files, scripts, added = null) {
+  const root = mkdtempSync(join(tmpdir(), 'mergeproof-measure-'));
+  try {
+    for (const [p, text] of Object.entries(files)) {
+      mkdirSync(dirname(join(root, p)), { recursive: true });
+      writeFileSync(join(root, p), text);
+    }
+    const url = (p) => pathToFileURL(join(root, p)).href;
+    const result = scripts.map(([p, end, ranges = []]) => ({
+      url: url(p),
+      functions: [{ ranges: [{ startOffset: 0, endOffset: typeof end === 'function' ? end(url(p)) : end, count: 1 }] }, ...ranges.map(([startOffset, endOffset, count]) => ({ ranges: [{ startOffset, endOffset, count }] }))],
+    }));
+    const sourceFiles = Object.keys(files).filter((p) => p.startsWith('src/'));
+    const addedLinesByFile = added ?? Object.fromEntries(sourceFiles.map((p) => [p, files[p].split('\n').map((_, i) => i + 1)]));
+    return measureAddedLines({ addedLinesByFile, sourceFiles, v8Coverage: [{ result }], repoRoot: root });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+test('measureAddedLines only trusts coverage of the text on disk', () => {
+  const text = 'export const a = 1;\n';
+  const files = { 'src/a.mjs': text, 'tests/a.test.mjs': text };
+  const seen = (scripts, f = files) => {
+    const m = measure(f, scripts);
+    return [m.covered, m.total, m.measured];
+  };
+  assert.deepEqual(seen([['src/a.mjs', text.length]]), [1, 1, true]);
+  assert.deepEqual(seen([['tests/a.test.mjs', text.length]]), [0, 1, true], 'a file nothing loaded is 0%, not unknown');
+  assert.deepEqual(seen([]), [0, 1, false], 'no data at all: not a Node runner');
+  assert.deepEqual(seen([['src/a.mjs', text.length + 900], ['tests/a.test.mjs', text.length + 900]]), [0, 1, false], 'vitest runs a rewritten copy');
+  assert.deepEqual(seen([['src/a.mjs', text.length + 900], ['tests/a.test.mjs', text.length]]), [0, 1, false], 'only the source was transformed');
+  assert.deepEqual(seen([['src/a.mjs', text.length + 900], ['src/a.mjs', text.length]]), [1, 1, true], 'one process ran it as written');
+  // Node's own type stripping keeps the offsets and appends a sourceURL comment.
+  const stripped = (url) => text.length + `\n\n//# sourceURL=${url}`.length;
+  assert.deepEqual(seen([['src/a.ts', stripped]], { 'src/a.ts': text }), [1, 1, true]);
+  assert.deepEqual(seen([['src/a.mjs', stripped]], { 'src/a.mjs': text }), [0, 1, false]);
+  // Nothing executable added: there is nothing to run.
+  assert.equal(measure({ 'src/a.mjs': '// note\n\n' }, []).measured, true);
+  assert.equal(measure(files, [], {}).measured, true);
+});
+
+test('a line that begins a function nothing called does not count as run', () => {
+  const text = 'export const used = () => 1;\nexport const dead = () => 2;\n';
+  const at = (s) => [text.indexOf(s), text.indexOf(s) + s.length];
+  const scripts = [['src/a.mjs', text.length, [[...at('() => 1'), 3], [...at('() => 2'), 0]]]];
+  assert.deepEqual(measure({ 'src/a.mjs': text }, scripts), { total: 2, covered: 1, ratio: 0.5, measured: true });
+});
+
+test('refactorHold: off, nothing added, unmeasured, below, at the minimum', () => {
+  const seen = (ratio, over = {}) => ({ total: 10, covered: ratio * 10, ratio, measured: true, ...over });
+  assert.equal(refactorHold(seen(0), 0), null);
+  assert.equal(refactorHold(seen(1, { total: 0, measured: true }), 0.8), null);
+  assert.deepEqual(refactorHold(null, 0.8), { code: 'REFACTOR_UNMEASURED' }, 'no answer is never a pass');
+  assert.deepEqual(refactorHold(seen(1, { measured: false }), 0.8), { code: 'REFACTOR_UNMEASURED' });
+  assert.deepEqual(refactorHold(seen(0.799), 0.8), { code: 'REFACTOR_UNCOVERED', pct: 79, minPct: 80 });
+  assert.equal(refactorHold(seen(0.8), 0.8), null);
+  for (let i = 1; i <= 100; i++) assert.equal(minPercent(i / 100), i);
+  assert.equal(minPercent(0.804), 81, 'the percentage shown is always below the one needed');
+});
+
+test('a refactor merges on its own only when existing tests run the added lines', () => {
+  const add = BASE_FILES['src/math.mjs'];
+  const arrow = { 'src/math.mjs': `${add}export const half = (n) => n / 3;\n` };
+  const covered = { 'src/math.mjs': add.replace('return a + b;', 'const sum = a + b;\n  return sum;') };
+  const cases = [
+    ['covered lines', covered, {}, 'MERGE', null],
+    ['a one-line function nothing calls', arrow, {}, 'HUMAN', /existing tests run 0% of the added lines \(needs 80%\)/],
+    ['a comment', { 'src/math.mjs': `// math\n${add}` }, {}, 'MERGE', null],
+    ['a file of another language', { ...covered, 'src/tool.py': 'print(1)\n' }, {}, 'HUMAN', /cannot measure whether tests run src\/tool\.py/],
+    ['the rule turned off', arrow, { proof: { minRefactorCoverage: 0 } }, 'MERGE', null],
+    ['a runner that is not Node', covered, { blind: true }, 'HUMAN', /could not measure whether existing tests run the added lines/],
+  ];
+  for (const [name, change, { blind = false, proof }, expected, note] of cases) {
+    const repo = createRepo(undefined, proof ? { proof } : undefined);
+    try {
+      const baseSha = repo.git(['rev-parse', 'HEAD']);
+      const config = parseConfig(repo.git(['show', `${baseSha}:.mergeproof.json`]));
+      repo.branch('agent/r').write(change);
+      const headSha = repo.commit('chore: tidy');
+      const deps = blind ? { ...defaultDeps, runTests: (...a) => ({ ...defaultDeps.runTests(...a), v8Coverage: undefined }) } : defaultDeps;
+      const res = evaluate({ root: repo.dir, baseSha, headSha, config, claims: { subjects: ['chore: tidy'] }, ci: 'green', agent: 'claude-code', model: 'glm-5.2', ledger: SEEDED }, deps);
+      const why = `${name}: ${JSON.stringify(res.verdict)}`;
+      assert.equal(res.verdict.verdict, expected, why);
+      assert.equal(res.proof.ok, true, `${name}: a hold is not a failed proof`);
+      if (note) assert.match(res.verdict.notes[0].text, note, why);
+    } finally {
+      repo.cleanup();
+    }
   }
 });
