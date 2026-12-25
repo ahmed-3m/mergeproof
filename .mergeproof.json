@@ -40,6 +40,8 @@
       "src/testsetup.mjs",
       "src/ledger.mjs",
       "src/verdictfile.mjs",
+      "src/adapters/git.mjs",
+      "src/commands/check.mjs",
       "src/commands/apply.mjs",
       "src/land.mjs",
       "action.yml",

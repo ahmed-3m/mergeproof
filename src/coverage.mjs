@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { isAbsolute, join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -90,6 +90,65 @@ function executableLineNumbers(text) {
       if (t === '' || t.startsWith('//') || CLOSE_ONLY.test(t)) return;
       lines.add(i + 1);
     });
+  return lines;
+}
+
+// JavaScript also ends a line at a lone CR, U+2028 and U+2029; git and this
+// module do not, so code after one would hide behind a `//` on "the same" line.
+const HIDDEN_NEWLINE = /\r(?!\n)|[\u2028\u2029]/;
+
+/**
+ * Lines that look like comments, without parsing JavaScript to be sure: those
+ * inside `/* ... *\/`, and `//` lines that may really sit in a block comment,
+ * a template, JSX text (`// <Run />`) or a continued string and run code. measureAddedLines counts one
+ * only when it did NOT run, so a comment can never raise the share and code
+ * dressed as a comment can never disappear from it.
+ */
+function commentLikeLines(text) {
+  // One pass over a line: what is left without comments and strings, and
+  // whether it ends inside a block comment. A quote nothing closes is a plain
+  // character (an apostrophe in a regex or in JSX text).
+  const strip = (line, inBlock) => {
+    let code = '';
+    let i = 0;
+    if (inBlock) {
+      const end = line.indexOf('*/');
+      if (end === -1) return { code, inBlock };
+      i = end + 2;
+    }
+    const unclosed = new Set();
+    while (i < line.length) {
+      const c = line[i];
+      if (c === '/' && line[i + 1] === '*') {
+        const end = line.indexOf('*/', i + 2);
+        if (end === -1) return { code, inBlock: true };
+        i = end + 2;
+        continue;
+      }
+      if ((c === "'" || c === '"' || c === '`') && !unclosed.has(c)) {
+        let end = i + 1;
+        while (end < line.length && line[end] !== c) end += line[end] === '\\' ? 2 : 1;
+        if (end < line.length) i = end;
+        else unclosed.add(c);
+      }
+      code += c;
+      i++;
+    }
+    return { code, inBlock: false };
+  };
+  const lines = new Set();
+  let inBlock = false;
+  let previous = '';
+  text.split('\n').forEach((raw, i) => {
+    const t = raw.trim();
+    const slashes = !inBlock && t.startsWith('//');
+    if (slashes && (/\*\/|[`{<]/.test(t) || previous.endsWith('\\'))) lines.add(i + 1);
+    previous = t;
+    if (t === '' || slashes) return;
+    const rest = strip(t, inBlock);
+    inBlock = rest.inBlock;
+    if (rest.code.trim() === '' || t.startsWith('//')) lines.add(i + 1); // `// */ run()` closes the block
+  });
   return lines;
 }
 
@@ -266,7 +325,7 @@ export function coveredLinesFromV8(v8JsonObjects, repoRoot, { inexact = null } =
       const uncalled = inexact ? uncalledFunctionLines(script, text) : null;
       let entry = files.get(path);
       if (!entry) {
-        entry = { covered: new Set(), executable: executableLineNumbers(text) };
+        entry = readLines(text, inexact !== null);
         files.set(path, entry);
       }
       // Only executable lines can be "covered": blank, comment and lone-brace
@@ -295,20 +354,26 @@ export function computeDiffCoverage({ addedLinesByFile, sourceFiles, v8Coverage,
   return countAdded(coveredLinesFromV8(v8Coverage, repoRoot), { addedLinesByFile, sourceFiles, repoRoot });
 }
 
-function countAdded(loaded, { addedLinesByFile, sourceFiles, repoRoot }) {
+/** A file's executable lines, none covered yet; `strict` adds the comment-like ones. */
+function readLines(text, strict) {
+  const commentLike = strict ? commentLikeLines(text) : new Set();
+  return { covered: new Set(), executable: new Set([...executableLineNumbers(text), ...commentLike]), commentLike };
+}
+
+function countAdded(loaded, { addedLinesByFile, sourceFiles, repoRoot, strict = false }) {
   let total = 0;
   let covered = 0;
   for (const file of sourceFiles ?? []) {
     const added = addedLinesByFile?.[file];
     if (!added || added.length === 0) continue;
-    const entry = loaded[file];
     // A file no run loaded: read it here (the worktree still exists) so its
     // added executable lines still count — all of them uncovered.
-    const executable = entry ? entry.executable : executableLineNumbers(readSource(join(repoRoot, file)) ?? '');
+    const entry = loaded[file] ?? readLines(readSource(join(repoRoot, file)) ?? '', strict);
     for (const line of added) {
-      if (!executable.has(line)) continue;
+      const ran = entry.covered.has(line);
+      if (!entry.executable.has(line) || (ran && entry.commentLike.has(line))) continue;
       total++;
-      if (entry?.covered.has(line)) covered++;
+      if (ran) covered++;
     }
   }
   return { total, covered, ratio: total === 0 ? 1 : covered / total };
@@ -319,14 +384,24 @@ function countAdded(loaded, { addedLinesByFile, sourceFiles, repoRoot }) {
  * the answer can be trusted. Not measured: no usable data at all (a runner
  * that is not Node, or one that transforms every file), or a changed file that
  * only ran transformed. A changed file nothing loaded is measured, at 0%.
+ * Also not measured, whatever ran: a changed file whose added lines cannot be
+ * told (the diff shows another number than `addedCounts`, git's own count; a
+ * line terminator only JavaScript knows; a symlink).
  * @returns {{ total: number, covered: number, ratio: number, measured: boolean }}
  */
-export function measureAddedLines({ addedLinesByFile, sourceFiles, v8Coverage, repoRoot }) {
+export function measureAddedLines({ addedLinesByFile, addedCounts = {}, sourceFiles, v8Coverage, repoRoot }) {
   const inexact = new Set();
   const loaded = coveredLinesFromV8(v8Coverage, repoRoot, { inexact });
-  const counted = countAdded(loaded, { addedLinesByFile, sourceFiles, repoRoot });
+  const counted = countAdded(loaded, { addedLinesByFile, sourceFiles, repoRoot, strict: true });
+  const unclear = (sourceFiles ?? []).some((f) => {
+    const added = addedLinesByFile?.[f]?.length ?? 0;
+    if (added !== (addedCounts[f] ?? added)) return true;
+    const path = join(repoRoot, f);
+    if (!existsSync(path)) return false; // deleted
+    return !lstatSync(path).isFile() || (added > 0 && HIDDEN_NEWLINE.test(readSource(path)));
+  });
   const blind = Object.keys(loaded).length === 0 || (sourceFiles ?? []).some((f) => inexact.has(f) && !loaded[f] && addedLinesByFile?.[f]?.length > 0);
-  return { ...counted, measured: counted.total === 0 || !blind };
+  return { ...counted, measured: !unclear && (counted.total === 0 || !blind) };
 }
 
 /** A minimum share as the whole percentage shown to people; a ratio below it always floors to less. */
@@ -337,7 +412,7 @@ export const minPercent = (min) => Math.ceil(min * 100 - 1e-9);
  * measureAddedLines returned; nothing at all counts as not measured.
  */
 export function refactorHold(seen, min) {
-  if (!(min > 0) || seen?.total === 0) return null;
+  if (!(min > 0)) return null;
   if (!seen?.measured) return { code: 'REFACTOR_UNMEASURED' };
-  return seen.ratio < min ? { code: 'REFACTOR_UNCOVERED', pct: Math.floor(seen.ratio * 100), minPct: minPercent(min) } : null;
+  return seen.total > 0 && seen.ratio < min ? { code: 'REFACTOR_UNCOVERED', pct: Math.floor(seen.ratio * 100), minPct: minPercent(min) } : null;
 }

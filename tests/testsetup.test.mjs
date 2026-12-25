@@ -63,6 +63,18 @@ test('the test command is followed into other directories and packages', () => {
   assert.equal(setup('npm test', files)['api/own.mjs'], 'api/package.json', 'every package test script counts, workspaces or not');
 });
 
+test('leaving a directory, or an option that only looks like entering one, does not lose files', () => {
+  const files = { 'package.json': pkg({ ci: 'node ci.mjs' }), 'ci.mjs': null, 'root.mjs': null, 'web/run.mjs': null, 'web/x.mjs': null, 'api/run.mjs': null, 'src/a.ts': null, 'cfg/arm.ts': null };
+  const keys = (command) => Object.keys(setup(command, files)).sort();
+  assert.deepEqual(keys('(cd web && node run.mjs) && node root.mjs'), ['root.mjs', 'web/run.mjs']);
+  assert.deepEqual(keys('pushd web && node run.mjs && popd && node root.mjs'), ['root.mjs', 'web/run.mjs']);
+  assert.deepEqual(keys('cd web && node x.mjs && cd - && npm run ci'), ['ci.mjs', 'web/x.mjs']);
+  assert.deepEqual(keys('(cd web && node x.mjs); (cd api && node run.mjs)'), ['api/run.mjs', 'web/run.mjs', 'web/x.mjs'], 'may protect one too many, never one too few');
+  assert.deepEqual(keys('cd web && node x.mjs && cd "$OLDPWD" && node root.mjs'), ['root.mjs', 'web/x.mjs']);
+  const vitest = keys('vitest run --dir src --config ./cfg/arm');
+  for (const p of ['cfg/arm.ts', 'cfg/arm.js']) assert.ok(vitest.includes(p), p);
+});
+
 test('a directory given to a test runner is where the tests are, not setup', () => {
   const files = { 'src/index.ts': null, 'src/a.test.ts': null };
   assert.deepEqual(setup('npx vitest run src', files), {});

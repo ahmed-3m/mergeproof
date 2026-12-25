@@ -19,6 +19,7 @@ All notable changes to this project are documented here. The format follows [Kee
 - A new test file that asserts nothing, or only asserts constants, no longer proves a feature or bugfix: `RETRY` with the new reason `NO_ASSERTION` (JavaScript, TypeScript, Python and Go). `apply` repeats the check and refuses a verdict file that claims a proof without a new test that asserts anything.
 - Untested code can no longer merge as a refactor. A `chore:` or `refactor:` PR merges on its own only when the existing tests run at least `proof.minRefactorCoverage` (new, default `0.8`) of the lines it adds; less, or code that cannot be measured, is `HUMAN` with the proof still counted. It is measured for JavaScript and TypeScript that Node runs directly.
 - An added test line that reads `++ /dev/null` is no longer mistaken for a diff header, which hid the lines after it from the skip-marker rule.
+- A NUL byte in a source or test file no longer hides its lines from the gate. Git takes such a file for binary and reports no lines, which got it past the size limit and the skip-marker rule. Only images, fonts, media, PDFs and archives still count as zero lines.
 
 ### Fixed
 - The release workflow refuses a tag that does not match `package.json`, `src/version.mjs` and a non-empty CHANGELOG section (`scripts/check-release.mjs`), before it publishes or moves `v1`.

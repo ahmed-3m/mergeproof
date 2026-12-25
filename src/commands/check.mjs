@@ -79,7 +79,8 @@ export function evaluate({ root, baseSha, headSha, config, configSha = null, cla
   const sources = bucketPaths(files.map((f) => f.path), config).source;
   const wantMeasure = kind === 'refactor' && config.proof.minRefactorCoverage > 0 && sources.every((p) => MEASURABLE.test(p));
   const diffAdded = wantCoverage || wantMeasure ? addedLineNumbers(deps.git.diff(root, baseSha, headSha)) : null;
-  const sourceFiles = wantCoverage || wantMeasure ? sources : [];
+  const sourceFiles = wantCoverage || wantMeasure ? sources.filter((p) => !git.BINARY_ASSET.test(p)) : [];
+  const addedCounts = Object.fromEntries(files.map((f) => [f.path, f.added]));
   let measured = null; // of the last full head run, the one that decides
   const trees = {};
   let sandboxed = null; // { user, home, modules } once the first worktree is handed over
@@ -118,7 +119,7 @@ export function evaluate({ root, baseSha, headSha, config, configSha = null, cla
     // the very files that ran. No V8 data (a non-Node runner) leaves the ratio
     // unset and the coverage proof simply does not fire.
     if (collect && wantMeasure) {
-      measured = measureAddedLines({ addedLinesByFile: diffAdded, sourceFiles, v8Coverage: run.v8Coverage ?? [], repoRoot: dir });
+      measured = measureAddedLines({ addedLinesByFile: diffAdded, addedCounts, sourceFiles, v8Coverage: run.v8Coverage ?? [], repoRoot: dir });
     }
     if (collect && wantCoverage && Array.isArray(run.v8Coverage)) {
       run.coverageRatio = computeDiffCoverage({ addedLinesByFile: diffAdded, sourceFiles, v8Coverage: run.v8Coverage, repoRoot: dir }).ratio;

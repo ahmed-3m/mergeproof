@@ -57,7 +57,8 @@ The gate checks exactly this for a refactor:
 6. **The existing tests run your lines.** The pull request merges without a
    human only when the full suite runs at least `proof.minRefactorCoverage`
    (default 80%) of the lines you add. So change code the suite already
-   exercises, and add no function nothing calls. The gate can only measure
+   exercises, and add no function nothing calls. A block comment in code the
+   tests never run counts as a line they did not run. The gate can only measure
    JavaScript and TypeScript that Node runs directly; anything else goes to
    a human, which is not a failure of yours. Never write calls whose only
    purpose is to make a line run.

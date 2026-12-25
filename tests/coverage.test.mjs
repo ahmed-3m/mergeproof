@@ -12,6 +12,7 @@ import { addedLineNumbers, coveredLinesFromV8, computeDiffCoverage, measureAdded
 import { createRepo, testFile, FIXED_MATH, BASE_FILES } from './fixtures/repo.mjs';
 import { evaluate, defaultDeps } from '../src/commands/check.mjs';
 import { parseConfig } from '../src/config.mjs';
+import { addedLines, changedFiles, diff } from '../src/adapters/git.mjs';
 import { readLedger } from '../src/ledger.mjs';
 
 const SEEDED = readLedger(resolve('demo/ledger.json'));
@@ -381,6 +382,48 @@ test('measureAddedLines only trusts coverage of the text on disk', () => {
   assert.equal(measure(files, [], {}).measured, true);
 });
 
+test('measureAddedLines: code dressed as a comment still counts, comments never do', () => {
+  const lines = (src, added) => measure({ 'src/a.mjs': src }, [['src/a.mjs', src.length, [[src.indexOf('() =>'), src.lastIndexOf('1') + 1, 0]]]], { 'src/a.mjs': added });
+  assert.deepEqual(lines('/*\n// */ export const f = () => 1; /*\n*/\n', [2]), { total: 1, covered: 0, ratio: 0, measured: true });
+  assert.deepEqual(lines('const s = `\n// ${(() => 1)}\n`;\n', [2]), { total: 1, covered: 0, ratio: 0, measured: true });
+  for (const jsx of ['// {run()}', '// <Run />']) {
+    assert.deepEqual(measure({ 'src/v.js': `${jsx}\n` }, []), { total: 1, covered: 0, ratio: 0, measured: false }, `${jsx} is live code in JSX`);
+  }
+  assert.equal(measure({ 'src/v.js': '// a note\n' }, []).total, 0);
+  const padded = `/* pad\n${'pad\n'.repeat(20)}*/\nexport const f = () => 1;\n`;
+  assert.deepEqual(lines(padded, padded.split('\n').map((_, i) => i + 1)), { total: 1, covered: 0, ratio: 0, measured: true }, 'padding does not dilute');
+  for (const unit of ['/*', '`', "'\\", '/*\'`"']) {
+    const start = Date.now();
+    measure({ 'src/a.mjs': unit.repeat(200_000) }, []);
+    assert.ok(Date.now() - start < 5000, `a long line of ${unit} is scanned in one pass`);
+  }
+  for (const newline of ['\r', '\u2028', '\u2029']) assert.equal(lines(`// x${newline}export const f = () => 1;\n`, [1]).measured, false);
+  assert.equal(lines('// x\r\nexport const f = () => 1;\r\n', [1]).measured, true, 'CRLF is an ordinary line end');
+});
+
+test('measureAddedLines: a diff that shows fewer lines than git counts is not measured', () => {
+  const v8Coverage = [];
+  const input = { sourceFiles: ['src/a.mjs'], v8Coverage, repoRoot: tmpdir(), addedLinesByFile: {} };
+  assert.equal(measureAddedLines({ ...input, addedCounts: { 'src/a.mjs': 3 } }).measured, false);
+  assert.equal(measureAddedLines({ ...input, addedCounts: { 'src/a.mjs': NaN } }).measured, false);
+  assert.equal(measureAddedLines({ ...input, addedCounts: { 'src/a.mjs': 0 } }).measured, true);
+});
+
+test('a NUL byte hides no lines from the diff, the size limit or the skip rule', () => {
+  const repo = createRepo();
+  try {
+    const base = repo.git(['rev-parse', 'HEAD']);
+    repo.branch('agent/n').write({ 'src/n.mjs': `// \0\n${'0;\n'.repeat(9)}`, 'tests/n.test.mjs': '// \0\ntest.skip();\n', 'logo.png': '\0\n\n\n' });
+    const head = repo.commit('chore: n');
+    const added = Object.fromEntries(changedFiles(repo.dir, base, head).map((f) => [f.path, f.added]));
+    assert.deepEqual(added, { 'src/n.mjs': 10, 'tests/n.test.mjs': 2, 'logo.png': 0 });
+    assert.equal(addedLineNumbers(diff(repo.dir, base, head))['src/n.mjs'].length, 10);
+    assert.deepEqual(addedLines(repo.dir, base, head, ['tests/n.test.mjs'])['tests/n.test.mjs'][1], 'test.skip();');
+  } finally {
+    repo.cleanup();
+  }
+});
+
 test('a line that begins a function nothing called does not count as run', () => {
   const text = 'export const used = () => 1;\nexport const dead = () => 2;\n';
   const at = (s) => [text.indexOf(s), text.indexOf(s) + s.length];
@@ -409,6 +452,7 @@ test('a refactor merges on its own only when existing tests run the added lines'
     ['a one-line function nothing calls', arrow, {}, 'HUMAN', /existing tests run 0% of the added lines \(needs 80%\)/],
     ['a comment', { 'src/math.mjs': `// math\n${add}` }, {}, 'MERGE', null],
     ['a file of another language', { ...covered, 'src/tool.py': 'print(1)\n' }, {}, 'HUMAN', /cannot measure whether tests run src\/tool\.py/],
+    ['code behind a NUL byte', { 'src/new.mjs': '// \0\nexport const x = () => 1;\n' }, {}, 'HUMAN', /existing tests run 0% of the added lines/],
     ['the rule turned off', arrow, { proof: { minRefactorCoverage: 0 } }, 'MERGE', null],
     ['a runner that is not Node', covered, { blind: true }, 'HUMAN', /could not measure whether existing tests run the added lines/],
   ];

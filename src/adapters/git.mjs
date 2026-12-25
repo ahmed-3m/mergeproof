@@ -84,6 +84,11 @@ export function showFile(repoRoot, sha, path) {
   return res.code === 0 ? res.stdout : null;
 }
 
+// Files no runtime executes as code. Git counts no lines for anything it takes
+// for binary, and one NUL byte makes it take a source file for binary, so only
+// these are allowed to have no line count.
+export const BINARY_ASSET = /\.(?:png|jpe?g|gif|webp|avif|ico|bmp|tiff?|pdf|woff2?|ttf|otf|eot|mp[34]|webm|ogg|wav|mov|zip|gz|tgz)$/i;
+
 /** [{ path, status: 'A'|'M'|'D'|'R', oldPath?, added, deleted }] between two commits. */
 export function changedFiles(repoRoot, base, head) {
   const files = new Map();
@@ -105,26 +110,46 @@ export function changedFiles(repoRoot, base, head) {
   for (let i = 0; i < num.length - 1; ) {
     const [added, deleted, inline] = num[i++].split('\t');
     let path = inline;
+    let oldPath = null;
     if (!inline) {
-      i++; // old path
+      oldPath = num[i++];
       path = num[i++];
     }
     const f = files.get(path);
     if (f) {
-      f.added = added === '-' ? 0 : Number(added);
-      f.deleted = deleted === '-' ? 0 : Number(deleted);
+      if (added !== '-') [f.added, f.deleted] = [Number(added), Number(deleted)];
+      else if (!BINARY_ASSET.test(path)) [f.added, f.deleted] = countLines(diff(repoRoot, base, head, oldPath ? [oldPath, path] : [path]));
     }
   }
   return [...files.values()];
+}
+
+// --numstat has no --text: for a file git takes for binary, add up the hunk headers.
+function countLines(patch) {
+  let added = 0;
+  let deleted = 0;
+  let left = 0; // body lines still due: one of them can look like a header
+  for (const line of patch.split('\n')) {
+    if (left > 0) {
+      if (/^[+-]/.test(line)) left--;
+      continue;
+    }
+    const m = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/.exec(line);
+    if (!m) continue;
+    deleted += Number(m[1] ?? 1);
+    added += Number(m[2] ?? 1);
+    left = Number(m[1] ?? 1) + Number(m[2] ?? 1);
+  }
+  return [added, deleted];
 }
 
 export function changedPaths(repoRoot, base, head) {
   return changedFiles(repoRoot, base, head).map((f) => f.path);
 }
 
-/** Unified diff with no context, limited to `paths` when given. */
+/** Unified diff with no context, limited to `paths` when given. `--text`: a NUL byte must not hide a file's lines. */
 export function diff(repoRoot, base, head, paths = []) {
-  return git(repoRoot, ['diff', '-U0', '--no-color', '--no-ext-diff', base, head, '--', ...paths]).stdout;
+  return git(repoRoot, ['diff', '-U0', '-M', '--text', '--no-color', '--no-ext-diff', base, head, '--', ...paths]).stdout;
 }
 
 /** { path: addedLines[] } for the given paths. */

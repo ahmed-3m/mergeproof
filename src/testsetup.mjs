@@ -25,6 +25,8 @@ const MONOREPO = new Set(['turbo', 'nx', 'lerna']);
 const ALL_PACKAGES = /^(?:-w|-ws|-r|-F|--workspaces?|--filter|--recursive|workspaces?)(?:=|$)/;
 // Options that move a command to another directory.
 const DIR_OPTION = /^(?:-C|--prefix|--cwd|--dir|--directory)(?:=(.*))?$/;
+// Shell syntax after which a `cd` may no longer hold: a subshell, a pipe, a background job, going back.
+const LEAVES_DIR = /[()]|\bpopd\b|\bcd\s+-|(?:^|[^&])&(?!&)|(?:^|[^|])\|(?!\|)/;
 // Programs that run a directory's index file; for a test runner a bare directory only says where the tests are.
 const INTERPRETERS = new Set(['node', 'tsx', 'ts-node', 'bun', 'deno', 'python', 'python3', 'py', 'php']);
 
@@ -56,7 +58,10 @@ function resolveIn(tree, dir, raw) {
 /**
  * Files a command executes or loads, following `npm run x` (and `run-s x`)
  * into `scripts` ({ [dir]: that package.json's scripts }), and `cd x` or
- * `--prefix x` into another directory. `seen` stops scripts that call each other.
+ * `--prefix x` into another directory. A shell can leave a directory again
+ * (`(cd x && y) && z`, popd) and an option can mean something else (`vitest
+ * --dir src`); then a reference is looked up in every directory it may mean,
+ * which can only protect more. `seen` stops scripts that call each other.
  */
 function commandFiles(command, { tree, dir: startDir, scripts, seen = new Set() }) {
   const found = [];
@@ -69,45 +74,68 @@ function commandFiles(command, { tree, dir: startDir, scripts, seen = new Set() 
       found.push(...commandFiles(own[n], { tree, dir: at, scripts, seen }));
     }
   };
+  const isDir = (d) => d === '.' || [...tree.keys()].some((p) => p.startsWith(`${d.toLowerCase()}/`));
+  const visited = new Set([startDir]);
+  let leaves = LEAVES_DIR.test(command);
+  const enter = (from, raw) => {
+    for (const d of [...visited]) {
+      const to = joinDir(d, raw);
+      if (to !== null && isDir(to)) visited.add(to);
+    }
+    return joinDir(from, raw) ?? from;
+  };
   let cwd = startDir;
   for (const all of segments(command)) {
     if (all[0] === 'cd' || all[0] === 'pushd') {
-      cwd = joinDir(cwd, all[1] ?? '.') ?? cwd;
+      const to = all.slice(1).find((w) => !w.startsWith('-')); // not `cd -`, `cd -- x`
+      const at = to === undefined ? cwd : enter(cwd, to);
+      if (at !== cwd && isDir(at)) cwd = at;
+      else leaves = true; // `cd "$OLDPWD"`: it could be anywhere by now
       continue;
     }
     let dir = cwd;
     all.forEach((w, n) => {
       const m = DIR_OPTION.exec(w);
-      if (m) dir = joinDir(cwd, m[1] ?? all[n + 1] ?? '.') ?? dir;
+      if (m) dir = enter(cwd, m[1] ?? all[n + 1] ?? '.');
+    });
+    // Where the command most likely runs, then everywhere else it might.
+    const dirs = [...new Set([dir, cwd, ...(leaves ? visited : [])])];
+    const refs = (raw) => dirs.flatMap((d, n) => {
+      const files = resolveIn(tree, d, raw);
+      return n === 0 || files.some((f) => tree.has(f.toLowerCase())) ? files : [];
     });
     const everywhere = all.some((w) => MONOREPO.has(programName(w)) || ALL_PACKAGES.test(w));
-    const follow = (name) => (everywhere ? Object.keys(scripts) : [dir]).forEach((at) => followIn(at, name));
+    const follow = (name) => (everywhere ? Object.keys(scripts) : dirs).forEach((at) => followIn(at, name));
     let i = 0;
     while (i < all.length - 1 && (WRAPPERS.has(programName(all[i])) || /^\w+=/.test(all[i]) || (i > 0 && all[i].startsWith('-')))) i++;
     const program = programName(all[i]);
     const args = all.slice(i + 1);
     // What the wrappers carry can load code too: NODE_OPTIONS='--import ./x.mjs'.
-    for (const w of all.slice(0, i)) for (const part of w.split(/[\s=]+/)) if (/[./]/.test(part)) found.push(...resolveIn(tree, dir, part));
+    for (const w of all.slice(0, i)) for (const part of w.split(/[\s=]+/)) if (/[./]/.test(part)) found.push(...refs(part));
     if (PACKAGE_MANAGERS.has(program) || MONOREPO.has(program)) {
       for (const a of args) follow(a === 't' || a === 'tst' ? 'test' : a);
       const at = args.findIndex((a) => !PACKAGE_MANAGERS.has(a) && RUNS_FILES.has(a)); // `yarn vitest --config x`
-      if (at >= 0) found.push(...commandFiles(args.slice(at).join(' '), { tree, dir, scripts: {} }));
+      if (at >= 0) for (const d of dirs) found.push(...commandFiles(args.slice(at).join(' '), { tree, dir: d, scripts: {} }));
     } else if (/^(?:run-s|run-p|npm-run-all)$/.test(program)) {
       for (const a of args) {
-        if (a.endsWith('*')) for (const n of Object.keys(scripts[dir] ?? {})) if (n.startsWith(a.replace(/\*+$/, ''))) follow(n);
+        if (a.endsWith('*')) for (const n of dirs.flatMap((d) => Object.keys(scripts[d] ?? {}))) if (n.startsWith(a.replace(/\*+$/, ''))) follow(n);
         follow(a);
       }
     }
     if (program === 'make') {
       // make reads the first of these that exists, so adding one replaces the others.
-      for (const name of ['GNUmakefile', 'makefile', 'Makefile']) found.push(posix.join(dir, name));
+      const names = ['GNUmakefile', 'makefile', 'Makefile'];
+      dirs.forEach((d, n) => {
+        const files = names.map((name) => posix.join(d, name));
+        if (n === 0 || files.some((f) => tree.has(f.toLowerCase()))) found.push(...files);
+      });
     }
-    found.push(...resolveIn(tree, dir, all[i])); // ./scripts/test.sh
+    found.push(...refs(all[i])); // ./scripts/test.sh
     if (RUNS_FILES.has(program)) {
       args.forEach((a, n) => {
         const at = joinDir(dir, a);
-        const testDir = !INTERPRETERS.has(program) && !a.startsWith('-') && !args[n - 1]?.startsWith('-') && at !== null && !tree.has(at.toLowerCase()) && [...tree.keys()].some((p) => p.startsWith(`${at.toLowerCase()}/`));
-        if (!testDir) found.push(...resolveIn(tree, dir, a.startsWith('-') ? a.slice(a.indexOf('=') + 1) : a)); // not `vitest run src`
+        const testDir = !INTERPRETERS.has(program) && !a.startsWith('-') && !args[n - 1]?.startsWith('-') && at !== null && !tree.has(at.toLowerCase()) && isDir(at);
+        if (!testDir) found.push(...refs(a.startsWith('-') ? a.slice(a.indexOf('=') + 1) : a)); // not `vitest run src`
       });
     }
   }
