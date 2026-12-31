@@ -101,7 +101,9 @@ function readCommands(s, start, nested) {
           if (s[i] === '$') {
             w.dynamic = true;
             // "$@", "${args[@]}" and "${!args[@]}" are several words even in quotes.
-            if (/^\$(@|\{[^}]*@)/.test(s.slice(i, i + 200))) w.split = true;
+            const at = s.indexOf('@', i);
+            const close = s.indexOf('}', i);
+            if (at === i + 1 || (s[i + 1] === '{' && at !== -1 && (close === -1 || at < close))) w.split = true;
           }
           w.text += s[i++];
         }

@@ -189,7 +189,8 @@ test('findPullRequest reads the cd targets and the --base of the PR command', ()
   for (const [args, word] of [['$FLAGS', '$FLAGS'], ['--title $T', '$T'], ['--body $(printf body) --base dev', '$(printf body)'], ['--body `cat f`', '`cat f`'], ['"$@"', '$@'], ['"${args[@]}"', '${args[@]}'], ['"${!args[@]}"', '${!args[@]}']]) {
     assert.equal(findPullRequest(`gh pr create ${args}`).unknown, `the unquoted ${word}`, args);
   }
-  assert.equal(findPullRequest('gh pr create --body "$BODY" --title "${T}" --base dev').unknown, null);
+  assert.match(findPullRequest(`gh pr create "\${!${'a'.repeat(300)}[@]}"`).unknown, /^the unquoted/, 'a long array name');
+  assert.equal(findPullRequest('gh pr create --body "$BODY" --title "${T} @me" --base dev').unknown, null);
   // GH_REPO set for the command, or earlier in the same shell.
   for (const cmd of ['GH_REPO=o/r gh pr create', 'env GH_REPO=o/r gh pr create', 'export GH_REPO=o/r; gh pr create', 'export A=1 GH_REPO="o/r" && gh pr create', 'GH_REPO=o/r; gh pr create']) {
     assert.equal(findPullRequest(cmd).ghRepo, 'o/r', cmd);
