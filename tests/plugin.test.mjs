@@ -68,6 +68,16 @@ test('opensPullRequest finds gh pr create run as a command, and nothing else', (
     'git push 2>&1 && gh pr create --fill 2>&1 | tail',
     'gh pr create --title x --body "$(cat <<\'EOF\'\nbody\nEOF\n)"',
     'echo `gh pr create`',
+    // After a shell reserved word.
+    'if make; then gh pr create; fi',
+    'if ! gh pr create; then echo failed; fi',
+    'if make; then echo; else gh pr create; fi',
+    'for i in 1 2; do gh pr create && break; done',
+    'until gh pr create; do sleep 1; done',
+    // With flags before or between the command words.
+    'gh -R o/r pr create',
+    'gh pr --repo o/r create',
+    'gh --repo=o/r pr new',
   ];
   for (const cmd of runs) assert.equal(opensPullRequest(cmd), true, cmd);
   const doesNot = [
@@ -78,6 +88,11 @@ test('opensPullRequest finds gh pr create run as a command, and nothing else', (
     'gh pr createx',
     // An argument, quoted text or a heredoc body is not a command.
     'echo gh pr create',
+    'echo then gh pr create',
+    'if make; then echo gh pr create; fi',
+    'gh -R pr create',
+    'gh -R o/r pr view create',
+    'gh issue pr create',
     'echo "usage: gh pr create --fill"',
     'git commit -m "run gh pr create"',
     "cat > doc.md <<'EOF'\ngh pr create --fill\nEOF",
@@ -138,6 +153,17 @@ test('findPullRequest reads the cd targets and the --base of the PR command', ()
   for (const cmd of ['cd a && make |& tee log && gh pr create', 'cd a && make &> log && gh pr create', 'cd a && make &>>log; gh pr create']) {
     assert.deepEqual(findPullRequest(cmd), { cds: ['a'], base: null, head: null, repo: null, unknown: null, movesHead: null }, cmd);
   }
+  // A cd in an if, loop or case may not have run; one in a subshell there moves nothing.
+  for (const cmd of ['if x; then cd a; fi; gh pr create', 'if x; then\ncd a\nelse\ngh pr create\nfi', 'for d in a; do cd a; done; gh pr create', 'case x in a) cd b;; esac; gh pr create', 'while cd ..; do gh pr create; done']) {
+    assert.equal(findPullRequest(cmd).unknown, 'a cd inside an if, loop or case', JSON.stringify(cmd));
+  }
+  assert.equal(findPullRequest('if (cd a && make); then gh pr create; fi').unknown, null);
+  assert.deepEqual(findPullRequest('if x; then make; fi; cd a && gh pr create').cds, ['a'], 'the if is closed');
+  assert.equal(findPullRequest('if x; then git commit -m y; fi; gh pr create').movesHead, 'git commit');
+  // --repo counts wherever gh takes it, and the last one wins.
+  assert.equal(findPullRequest('gh -R o/r pr create').repo, 'o/r');
+  assert.equal(findPullRequest('gh pr -Ro/r create --base dev').repo, 'o/r');
+  assert.equal(findPullRequest('gh --repo a/b pr create -R o/r').repo, 'o/r');
   assert.equal(findPullRequest('cd "$DIR" && gh pr create').unknown, 'cd $DIR');
   assert.equal(findPullRequest('gh pr create --base "$B"').unknown, '--base $B');
   // Option values are consumed whole, as gh reads them; short switches cluster.
@@ -286,18 +312,34 @@ test('preflight checks the repository and base the PR command targets', (t) => {
   runProcess('git', ['remote', 'add', 'origin', 'https://example.invalid/fork.git'], { cwd: other.dir });
   runProcess('git', ['remote', 'add', 'upstream', 'https://example.invalid/main.git'], { cwd: other.dir });
   assert.match(skipped('gh pr create --base release'), /cannot tell which remote --base release is on/);
+  assert.match(skipped('gh pr create'), /cannot tell which remote the default base is on/);
   runProcess('git', ['config', 'remote.upstream.gh-resolved', 'base'], { cwd: other.dir });
   assert.match(skipped('gh pr create --base release'), /no local ref upstream\/release/);
   runProcess('git', ['update-ref', 'refs/remotes/upstream/release', 'main'], { cwd: other.dir });
   preflight(bash('gh pr create --base release', other.dir), deps);
   assert.deepEqual(checks.at(-1).args.slice(-2), ['--base', 'upstream/release']);
+  // Without --base, gh uses the default branch of that same remote.
+  assert.match(skipped('gh pr create'), /cannot tell the default branch of upstream; run git remote set-head upstream --auto/);
+  runProcess('git', ['symbolic-ref', 'refs/remotes/upstream/HEAD', 'refs/remotes/upstream/release'], { cwd: other.dir });
+  preflight(bash('gh pr create --fill', other.dir), deps);
+  assert.deepEqual(checks.at(-1).args.slice(-2), ['--base', 'upstream/release']);
+  // The branch's gh-merge-base setting comes before the default branch, after --base.
+  runProcess('git', ['config', 'branch.agent/bugfix-7-x.gh-merge-base', 'dev'], { cwd: other.dir });
+  assert.match(skipped('gh pr create'), /no local ref upstream\/dev for base dev/);
+  preflight(bash('gh pr create --base release', other.dir), deps);
+  assert.deepEqual(checks.at(-1).args.slice(-2), ['--base', 'upstream/release']);
+  runProcess('git', ['config', '--unset', 'branch.agent/bugfix-7-x.gh-merge-base'], { cwd: other.dir });
+  // origin's default branch is what check --local uses by itself.
+  runProcess('git', ['remote', 'remove', 'upstream'], { cwd: other.dir });
+  preflight(bash('gh pr create', other.dir), deps);
+  assert.ok(!checks.at(-1).args.includes('--base'));
   // A fork's only remote, resolved by gh to its parent repository: the base is
   // on a repository no local remote tracks.
-  runProcess('git', ['remote', 'remove', 'upstream'], { cwd: other.dir });
   runProcess('git', ['update-ref', 'refs/remotes/origin/release', 'main'], { cwd: other.dir });
   runProcess('git', ['config', 'remote.origin.gh-resolved', 'parent-owner/main'], { cwd: other.dir });
   const before = checks.length;
   assert.match(skipped('gh pr create --base release'), /gh resolves the base repository to parent-owner\/main/);
+  assert.match(skipped('gh pr create'), /gh resolves the base repository to parent-owner\/main/);
   assert.equal(checks.length, before);
   // gh takes the first remote with a gh-resolved value in its own order
   // (upstream, github, origin, others), whatever the value.

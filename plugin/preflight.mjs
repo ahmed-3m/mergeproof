@@ -119,33 +119,10 @@ export function preflight(input, deps = defaultDeps) {
   if (pr.head !== null) return skip(`gh pr create --head ${pr.head} opens the branch as it is on GitHub, which may not be this HEAD`);
   if (pr.repo !== null) return skip(`gh pr create --repo ${pr.repo}: cannot tell which remote it targets`);
 
-  // `gh pr create --base X` targets X on the repository gh resolves: the only
-  // remote, or the one `gh repo set-default` marked. Like gh (context.go,
-  // BaseRepo), the first remote with a gh-resolved value wins, in gh's order:
-  // upstream, github, origin, then the rest. A value that names a repository
-  // (OWNER/REPO, say a fork's parent) points gh at a repository no local remote
-  // may track, so that case is skipped.
   const args = [BIN, 'check', '--local', '--json'];
-  if (pr.base !== null) {
-    const remotes = deps.run('git', ['remote'], { cwd: root }).stdout.split('\n').map((r) => r.trim()).filter(Boolean);
-    const resolved = remotes
-      .map((name) => ({ name, score: REMOTE_SCORE[name.toLowerCase()] ?? 0, value: deps.run('git', ['config', '--get', `remote.${name}.gh-resolved`], { cwd: root }).stdout.trim() }))
-      .filter((r) => r.value !== '')
-      .sort((a, b) => b.score - a.score);
-    const first = resolved[0];
-    // gh does not order the other names among themselves: two of them is a guess.
-    if (first && resolved.some((r) => r !== first && r.score === first.score && (r.value !== 'base' || first.value !== 'base'))) {
-      return skip(`several remotes have a gh-resolved value; cannot tell which one gh uses for --base ${pr.base}`);
-    }
-    if (first && first.value !== 'base') return skip(`gh resolves the base repository to ${first.value}, which may not be a local remote`);
-    const remote = first?.name ?? (remotes.length === 1 ? remotes[0] : null);
-    if (remotes.length > 1 && !remote) return skip(`cannot tell which remote --base ${pr.base} is on; run gh repo set-default`);
-    const ref = remote ? `${remote}/${pr.base}` : pr.base;
-    if (deps.run('git', ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`], { cwd: root }).code !== 0) {
-      return skip(`no local ref ${ref} for base ${pr.base}; fetch it first`);
-    }
-    args.push('--base', ref);
-  }
+  const base = resolveBase(root, branch, pr.base, deps);
+  if (base.skip) return skip(base.skip);
+  if (base.ref) args.push('--base', base.ref);
   const res = deps.run(deps.node, args, { cwd: root, timeoutMs: CHECK_TIMEOUT_MS });
   let json = null;
   try {
@@ -175,6 +152,44 @@ export function preflight(input, deps = defaultDeps) {
     decision: 'ask',
     reason: `${head}. This change would go to a human reviewer, not merge on its own: ${why}. Open the pull request only if that is intended.`,
   };
+}
+
+// The local ref for the base branch gh will use: { ref }, { ref: null } when
+// check --local's own default is that branch, or { skip } with the reason it
+// cannot be told. The base is --base, else the branch's gh-merge-base setting,
+// else the default branch, on the repository gh resolves: the only remote, or
+// the one `gh repo set-default` marked. Like gh (context.go, BaseRepo), the
+// first remote with a gh-resolved value wins, in gh's order: upstream, github,
+// origin, then the rest. A value that names a repository (OWNER/REPO, say a
+// fork's parent) points gh at a repository no local remote may track.
+function resolveBase(root, branch, flag, deps) {
+  const git = (...args) => deps.run('git', args, { cwd: root });
+  const setting = flag === null && branch ? git('config', '--get', `branch.${branch}.gh-merge-base`).stdout.trim() : '';
+  const base = flag ?? (setting || null);
+  const named = flag !== null ? `--base ${flag}` : base ? `base ${base}` : 'the default base';
+  const remotes = git('remote').stdout.split('\n').map((r) => r.trim()).filter(Boolean);
+  const resolved = remotes
+    .map((name) => ({ name, score: REMOTE_SCORE[name.toLowerCase()] ?? 0, value: git('config', '--get', `remote.${name}.gh-resolved`).stdout.trim() }))
+    .filter((r) => r.value !== '')
+    .sort((a, b) => b.score - a.score);
+  const first = resolved[0];
+  // gh does not order the other names among themselves: two of them is a guess.
+  if (first && resolved.some((r) => r !== first && r.score === first.score && (r.value !== 'base' || first.value !== 'base'))) {
+    return { skip: `several remotes have a gh-resolved value; cannot tell which one gh uses for ${named}` };
+  }
+  if (first && first.value !== 'base') return { skip: `gh resolves the base repository to ${first.value}, which may not be a local remote` };
+  const remote = first?.name ?? (remotes.length === 1 ? remotes[0] : null);
+  if (remotes.length > 1 && !remote) return { skip: `cannot tell which remote ${named} is on; run gh repo set-default` };
+  if (base === null) {
+    // check --local already defaults to origin's default branch.
+    if (!remote || remote === 'origin') return { ref: null };
+    const head = git('symbolic-ref', '--quiet', '--short', `refs/remotes/${remote}/HEAD`);
+    if (head.code !== 0) return { skip: `cannot tell the default branch of ${remote}; run git remote set-head ${remote} --auto` };
+    return { ref: head.stdout.trim() };
+  }
+  const ref = remote ? `${remote}/${base}` : base;
+  if (git('rev-parse', '--verify', '--quiet', `${ref}^{commit}`).code !== 0) return { skip: `no local ref ${ref} for base ${base}; fetch it first` };
+  return { ref };
 }
 
 function firstLine(text) {

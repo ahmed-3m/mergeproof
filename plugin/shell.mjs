@@ -9,6 +9,11 @@
 const OPERATORS = new Set([';', '&', '|', '(', ')', '`', '\n']);
 // Words that run the rest of the line as the command.
 const PREFIXES = new Set(['{', '!', 'time', 'command', 'exec', 'env', 'nohup']);
+// Reserved words a command may follow (`then gh pr create`), and the words that
+// open and close an `if`, loop or `case`, whose body may not run.
+const RESERVED = new Set(['if', 'then', 'elif', 'else', 'while', 'until', 'do']);
+const COMPOUND_START = new Set(['if', 'while', 'until', 'for', 'select', 'case']);
+const COMPOUND_END = new Set(['fi', 'done', 'esac']);
 const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
 
 /**
@@ -183,9 +188,10 @@ function substitutionEnd(s, from, backtick) {
  * `cds` are the `cd`/`pushd` targets that run before it in the same shell, in
  * order. `base`, `head` and `repo` are its --base, --head and --repo values
  * (the last of each, as in gh) or null. `unknown` names what could not be
- * read for sure (a dynamic `cd`, a `cd` joined by `||`, a dynamic flag
- * value), or is null. `movesHead` names an earlier `git` command that can
- * move HEAD before the PR opens (`git commit`, `git checkout`, ...), or is null.
+ * read for sure (a dynamic `cd`, a `cd` joined by `||` or inside an `if`,
+ * loop or `case`, a dynamic flag value), or is null. `movesHead` names an
+ * earlier `git` command that can move HEAD before the PR opens (`git commit`,
+ * `git checkout`, ...), or is null.
  */
 export function findPullRequest(line) {
   if (typeof line !== 'string') return null;
@@ -204,26 +210,34 @@ export function findPullRequest(line) {
   let listStart = 0; // cds.length when the list began: `... &` runs it in a subshell
   const LIST_END = new Set([';', '\n', '&', null]);
   let inTick = false;
+  let compound = 0; // how many `if`s, loops and `case`s are open here
   for (const { words, sep } of splitCommands(line)) {
     const before = prevSep;
     prevSep = sep;
     if (before === '||') listOr = true;
     if (words.length > 0) {
       let k = 0;
-      while (k < words.length && (PREFIXES.has(words[k].text) || ASSIGNMENT.test(words[k].text))) k++;
+      while (k < words.length && (PREFIXES.has(words[k].text) || RESERVED.has(words[k].text) || ASSIGNMENT.test(words[k].text))) {
+        if (COMPOUND_START.has(words[k].text)) compound++;
+        k++;
+      }
       const [cmd, ...args] = words.slice(k);
+      if (cmd && COMPOUND_START.has(cmd.text)) compound++;
+      if (cmd && COMPOUND_END.has(cmd.text) && compound > 0) compound--;
+      const prFlags = cmd && /(^|[/\\])gh(\.exe)?$/i.test(cmd.text) ? prCreateFlags(args) : null;
       // A `cd` in a pipeline or in the background runs in a subshell: it moves nothing.
       const ownShell = before !== '|' && sep !== '|' && sep !== '&';
       if (cmd && (cmd.text === 'cd' || cmd.text === 'pushd') && ownShell) {
         listCd = true;
         if (before === '&&' || before === '||') listCondCd = true;
+        if (compound > 0) unknown ??= 'a cd inside an if, loop or case';
         const target = cdTarget(args);
         if (!target) cds.push('~');
         else if (target.dynamic || target.text === '-' || /^~[^/]/.test(target.text)) unknown ??= `cd ${target.text}`;
         else cds.push(target.text);
-      } else if (cmd && /(^|[/\\])gh(\.exe)?$/i.test(cmd.text) && args[0]?.text === 'pr' && ['create', 'new'].includes(args[1]?.text)) {
+      } else if (prFlags) {
         if (listCd && listOr) unknown ??= 'a cd joined by ||';
-        const flags = createFlags(args.slice(2));
+        const flags = createFlags(prFlags);
         return { cds, base: flags.base, head: flags.head, repo: flags.repo, unknown: unknown ?? flags.unknown, movesHead };
       } else if (cmd && /(^|[/\\])git(\.exe)?$/i.test(cmd.text)) {
         movesHead ??= headMover(args);
@@ -243,11 +257,29 @@ export function findPullRequest(line) {
     const closes = sep === ')' || (sep === '`' && inTick);
     if (sep === '`') inTick = !inTick;
     if (opens) {
-      stack.push({ cds: [...cds], unknown, listCd, listOr, listCondCd, listStart });
+      stack.push({ cds: [...cds], unknown, listCd, listOr, listCondCd, listStart, compound });
       listCd = listOr = listCondCd = false;
       listStart = cds.length;
     }
-    if (closes && stack.length > 0) ({ cds, unknown, listCd, listOr, listCondCd, listStart } = stack.pop());
+    if (closes && stack.length > 0) ({ cds, unknown, listCd, listOr, listCondCd, listStart, compound } = stack.pop());
+  }
+  return null;
+}
+
+// The flag words of `gh pr create` (or `new`), or null for any other gh
+// command. gh also takes flags before and between the two command words
+// (`gh -R o/r pr create`); there, one without an attached value takes the next word.
+function prCreateFlags(args) {
+  const flags = [];
+  let inPr = false;
+  for (let j = 0; j < args.length; j++) {
+    const t = args[j].text;
+    if (t.startsWith('-') && t !== '-') {
+      flags.push(args[j]);
+      if (!t.includes('=') && (t.startsWith('--') || t.length === 2) && j + 1 < args.length) flags.push(args[++j]);
+    } else if (!inPr && t === 'pr') inPr = true;
+    else if (inPr && (t === 'create' || t === 'new')) return [...flags, ...args.slice(j + 1)];
+    else return null;
   }
   return null;
 }
