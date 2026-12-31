@@ -158,8 +158,8 @@ export function preflight(input, deps = defaultDeps) {
   };
 }
 
-// The local ref for the base branch gh will use: { ref }, { ref: null } when
-// check --local's own default is that branch, or { skip } with the reason it
+// The local ref for the base branch gh will use: { ref }, { ref: null } in
+// a repo with no remote (check --local picks its default), or { skip } with the reason it
 // cannot be told. The base is --base, else the branch's gh-merge-base setting,
 // else the default branch, on the repository gh resolves: the only remote, or
 // the one `gh repo set-default` marked. Like gh (context.go, BaseRepo), the
@@ -185,8 +185,7 @@ function resolveBase(root, branch, flag, deps) {
   const remote = first?.name ?? (remotes.length === 1 ? remotes[0] : null);
   if (remotes.length > 1 && !remote) return { skip: `cannot tell which remote ${named} is on; run gh repo set-default` };
   if (base === null) {
-    // check --local already defaults to origin's default branch.
-    if (!remote || remote === 'origin') return { ref: null };
+    if (!remote) return { ref: null };
     const head = git('symbolic-ref', '--quiet', '--short', `refs/remotes/${remote}/HEAD`);
     if (head.code !== 0) return { skip: `cannot tell the default branch of ${remote}; run git remote set-head ${remote} --auto` };
     return { ref: head.stdout.trim() };

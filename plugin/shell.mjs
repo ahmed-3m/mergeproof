@@ -100,8 +100,8 @@ function readCommands(s, start, nested) {
         else {
           if (s[i] === '$') {
             w.dynamic = true;
-            // "$@" and "${args[@]}" are several words even in quotes.
-            if (/^\$(@|\{(@|\w+\[@\]))/.test(s.slice(i, i + 200))) w.split = true;
+            // "$@", "${args[@]}" and "${!args[@]}" are several words even in quotes.
+            if (/^\$(@|\{[^}]*@)/.test(s.slice(i, i + 200))) w.split = true;
           }
           w.text += s[i++];
         }
@@ -333,9 +333,10 @@ function prCreateFlags(args) {
   return null;
 }
 
-// The value of a `GH_REPO=value` word, or undefined.
+// The value of a `GH_REPO=value` word, or undefined. An empty one counts as
+// none: it may not run (`false && GH_REPO=; ...`), so it never clears a value.
 function ghRepoValue({ text }) {
-  return text.startsWith('GH_REPO=') ? text.slice('GH_REPO='.length) : undefined;
+  return text.startsWith('GH_REPO=') ? text.slice('GH_REPO='.length) || undefined : undefined;
 }
 
 // The directory word of `cd`/`pushd` args: options first, `--` ends them.

@@ -186,7 +186,7 @@ test('findPullRequest reads the cd targets and the --base of the PR command', ()
   assert.deepEqual(findPullRequest('make && cd b $(true) && gh pr create').cds, ['b']);
   assert.equal(findPullRequest('false || cd b"$(true)"; gh pr create').unknown, 'cd b$(true)');
   // Unquoted, an expansion can add flags of its own, wherever it stands.
-  for (const [args, word] of [['$FLAGS', '$FLAGS'], ['--title $T', '$T'], ['--body $(printf body) --base dev', '$(printf body)'], ['--body `cat f`', '`cat f`'], ['"$@"', '$@'], ['"${args[@]}"', '${args[@]}']]) {
+  for (const [args, word] of [['$FLAGS', '$FLAGS'], ['--title $T', '$T'], ['--body $(printf body) --base dev', '$(printf body)'], ['--body `cat f`', '`cat f`'], ['"$@"', '$@'], ['"${args[@]}"', '${args[@]}'], ['"${!args[@]}"', '${!args[@]}']]) {
     assert.equal(findPullRequest(`gh pr create ${args}`).unknown, `the unquoted ${word}`, args);
   }
   assert.equal(findPullRequest('gh pr create --body "$BODY" --title "${T}" --base dev').unknown, null);
@@ -194,7 +194,9 @@ test('findPullRequest reads the cd targets and the --base of the PR command', ()
   for (const cmd of ['GH_REPO=o/r gh pr create', 'env GH_REPO=o/r gh pr create', 'export GH_REPO=o/r; gh pr create', 'export A=1 GH_REPO="o/r" && gh pr create', 'GH_REPO=o/r; gh pr create']) {
     assert.equal(findPullRequest(cmd).ghRepo, 'o/r', cmd);
   }
-  for (const cmd of ['GH_REPO=o/r gh pr view; gh pr create', '(export GH_REPO=o/r); gh pr create', 'echo GH_REPO=o/r; gh pr create']) {
+  // One that may not run never clears an earlier value.
+  assert.equal(findPullRequest('export GH_REPO=o/r; false && GH_REPO=; gh pr create').ghRepo, 'o/r');
+  for (const cmd of ['GH_REPO= gh pr create', 'GH_REPO=o/r gh pr view; gh pr create', '(export GH_REPO=o/r); gh pr create', 'echo GH_REPO=o/r; gh pr create']) {
     assert.equal(findPullRequest(cmd).ghRepo, undefined, cmd);
   }
   // An earlier git command that can move HEAD is named; a push is not.
@@ -327,7 +329,9 @@ test('preflight checks the repository and base the PR command targets', (t) => {
   }
   assert.match(skipped('gh pr create --repo upstream/x'), /--repo upstream\/x: cannot tell which remote/);
   assert.match(skipped('GH_REPO=upstream/x gh pr create'), /GH_REPO is set to upstream\/x/);
-  assert.match(preflight(bash('gh pr create', other.dir), { ...deps, env: { GH_REPO: 'upstream/x' } }).warning, /GH_REPO is set to upstream\/x/);
+  for (const cmd of ['gh pr create', 'false && GH_REPO=; gh pr create']) {
+    assert.match(preflight(bash(cmd, other.dir), { ...deps, env: { GH_REPO: 'upstream/x' } }).warning, /GH_REPO is set to upstream\/x/, cmd);
+  }
   assert.match(skipped('gh pr create $FLAGS'), /cannot resolve the unquoted \$FLAGS before it runs/);
   assert.equal(checks.length, 2);
 
@@ -352,10 +356,13 @@ test('preflight checks the repository and base the PR command targets', (t) => {
   preflight(bash('gh pr create --base release', other.dir), deps);
   assert.deepEqual(checks.at(-1).args.slice(-2), ['--base', 'upstream/release']);
   runProcess('git', ['config', '--unset', 'branch.agent/bugfix-7-x.gh-merge-base'], { cwd: other.dir });
-  // origin's default branch is what check --local uses by itself.
+  // The same for origin: no guess at origin/main when its default is unknown.
   runProcess('git', ['remote', 'remove', 'upstream'], { cwd: other.dir });
+  runProcess('git', ['update-ref', 'refs/remotes/origin/main', 'main'], { cwd: other.dir });
+  assert.match(skipped('gh pr create'), /cannot tell the default branch of origin; run git remote set-head origin --auto/);
+  runProcess('git', ['symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main'], { cwd: other.dir });
   preflight(bash('gh pr create', other.dir), deps);
-  assert.ok(!checks.at(-1).args.includes('--base'));
+  assert.deepEqual(checks.at(-1).args.slice(-2), ['--base', 'origin/main']);
   // A fork's only remote, resolved by gh to its parent repository: the base is
   // on a repository no local remote tracks.
   runProcess('git', ['update-ref', 'refs/remotes/origin/release', 'main'], { cwd: other.dir });
