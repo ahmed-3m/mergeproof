@@ -21,12 +21,12 @@ test('classifyKind derives the kind from paths only', () => {
   assert.equal(classifyKind([], cfg), null);
 });
 
-test('code under a docs glob is source, not docs', () => {
-  for (const p of ['docs/tool.mjs', 'docs/a.ts', 'docs/x/b.TSX', 'docs/conf.py', 'docs/build.sh', 'docs/lib.wasm']) {
+test('under a docs glob only known inert files are docs, the rest is source', () => {
+  for (const p of ['docs/tool.mjs', 'docs/a.ts', 'docs/x/b.TSX', 'docs/conf.py', 'docs/build.sh', 'docs/lib.wasm', 'docs/tool', 'docs/Makefile', 'docs/index.html', 'docs/page.mdx', 'docs/x.unknown']) {
     assert.equal(classifyKind([p], cfg), 'refactor', p);
     assert.deepEqual(bucketPaths([p], cfg).source, [p]);
   }
-  for (const p of ['docs/a.md', 'docs/logo.png', 'docs/api.json', 'docs/site.css', 'docs/CNAME']) assert.equal(classifyKind([p], cfg), 'docs', p);
+  for (const p of ['docs/a.md', 'docs/logo.png', 'docs/api.json', 'docs/site.css', 'docs/notes.TXT', 'docs/CNAME', 'docs/LICENSE', 'docs/.nojekyll']) assert.equal(classifyKind([p], cfg), 'docs', p);
   assert.equal(classifyKind(['docs/tool.mjs', 'docs/tool.test.mjs'], cfg), 'feature');
   const custom = { ...cfg, paths: { ...cfg.paths, docs: ['guide/**'] } };
   assert.equal(classifyKind(['guide/tool.mjs'], custom), 'refactor', 'whatever the docs globs are');

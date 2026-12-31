@@ -5,8 +5,8 @@ All notable changes to this project are documented here. The format follows [Kee
 ## [Unreleased]
 
 ### Security
-- Code under a docs path is no longer documentation. A script such as `docs/tool.mjs` or `docs/conf.py` matched `paths.docs`, so a PR with only such files was `docs` (green CI is its only proof), and a refactor's lines there were never measured. Files with a code extension are now source wherever they are, in `check` and `apply`. An agent PR titled `docs:` that touches one is a `kindLabelMismatch` (`HUMAN`).
-- This repo's `paths.humanOnly` covers every module `check` and `apply` load, the CLI entry points and `scripts/check-release.mjs`. A test fails when a new gate module is missing from it.
+- Code under a docs path is no longer documentation. A script such as `docs/tool.mjs` or `docs/conf.py` matched `paths.docs`, so a PR with only such files was `docs` (green CI is its only proof), and a refactor's lines there were never measured. Now only text, data, style and media files count as docs, in `check` and `apply`; anything else a docs glob matches, HTML, MDX and files without an extension included, is source. An agent PR titled `docs:` that touches one is a `kindLabelMismatch` (`HUMAN`).
+- This repo's `paths.humanOnly` covers every module `check`, `apply` and `sync` load, the CLI entry point and `scripts/check-release.mjs`. A test fails when a new gate module is missing from it.
 - `SECURITY.md` says plainly that the coverage rules do not stop hostile code: the PR's code runs in the process that writes the coverage data, and can forge it or just call itself.
 
 ## [1.1.1] - 2026-12-25
