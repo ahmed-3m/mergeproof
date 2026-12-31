@@ -10,6 +10,7 @@ import { spawnSync } from 'node:child_process';
 import { runInit, detect, defaultDeps } from '../src/commands/init.mjs';
 import { redactSecret } from '../src/adapters/gh.mjs';
 import { parseConfig } from '../src/config.mjs';
+import { matchesAny } from '../src/glob.mjs';
 
 const PKG = `${JSON.stringify({ name: 'app', scripts: { test: 'node --test' } }, null, 2)}\n`;
 const PLACEHOLDER_PKG = `${JSON.stringify({ name: 'app', scripts: { test: 'echo "Error: no test specified" && exit 1' } }, null, 2)}\n`;
@@ -360,17 +361,15 @@ test('init writes the detected testFileCommand into .mergeproof.json, and it par
   }
 });
 
-test('detect keeps the default test globs and adds __tests__/** or spec/** only when nothing matches', async () => {
-  const repo = makeRepo({ 'package.json': PKG, 'tests/x.test.mjs': '', '.github/workflows/ci.yml': ci('CI', 'pull_request') });
-  const stray = makeRepo({ 'package.json': PKG, '.github/workflows/ci.yml': ci('CI', 'pull_request') });
+test('init writes no test globs: the defaults already cover __tests__/ and spec/', async () => {
+  const stray = makeRepo(BASE);
   stray.write('__tests__/a.js', '');
   stray.write('spec/a.js', '');
   try {
-    const defaults = (await import('../src/config.mjs')).defaultConfig().paths.tests;
-    assert.deepEqual(detect(repo.dir, detectDeps(repo, { model: 'm', botLogin: 'bot' })).testPaths, defaults);
-    assert.deepEqual(detect(stray.dir, detectDeps(stray, { model: 'm', botLogin: 'bot' })).testPaths, [...defaults, '__tests__/**', 'spec/**']);
+    assert.equal(await runInit(RUN, depsFor(stray, fakeGh(), [])), 0);
+    const cfg = parseConfig(readFileSync(join(stray.dir, '.mergeproof.json'), 'utf8'));
+    for (const p of ['__tests__/a.js', 'spec/a.js', 'src/__tests__/a.js']) assert.ok(matchesAny(p, cfg.paths.tests), p);
   } finally {
-    repo.cleanup();
     stray.cleanup();
   }
 });

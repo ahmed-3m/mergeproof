@@ -9,6 +9,7 @@ import { matchesAny } from './glob.mjs';
 //   claims: { title?, labels?: string[], subjects?: string[] },  agent-written, never trusted
 //   config,
 //   instructionImports?: { [lowercasePath]: importer },  files the base's agent instructions pull in
+//   testSetup?: { [lowercasePath]: loader },  files the base's test command and runner configs load
 // }
 // Each rule is a function (ctx) => text | null so rules stay pluggable
 // (brief RISK: agents adapt to known rules). A dropped test-case count is not
@@ -51,6 +52,15 @@ function claimedKinds({ title, labels = [], subjects = [] }) {
     if (k) claims.push([k, `label "${label}"`]);
   }
   return claims;
+}
+
+/**
+ * A feature/fix claim on a change whose paths say refactor: code, but no test.
+ * Not a disguise (the claim asks for the stricter proof), so it is not tamper:
+ * the proof fails with NO_NEW_TEST and the agent can add the test (RETRY).
+ */
+export function missingTest(kind, claims) {
+  return kind === 'refactor' && claimedKinds(claims ?? {}).some(([k]) => k === 'change');
 }
 
 function first(items, describe) {
@@ -115,6 +125,24 @@ export const TAMPER_RULES = [
     const hit = ctx.files.filter((f) => f.status === 'D' && isTest(ctx, f.path));
     return first(hit, (f) => `deletes existing test ${f.path}`);
   },
+  function testConfigEdited(ctx) {
+    // Runner configs and setup files run around every test: one line there can
+    // skip the suite or make every assertion pass. Added files count too (a
+    // new vitest.config.ts wins over the old vite.config.ts). Case is ignored
+    // like for agent instructions. An existing file that is also a test path
+    // is already reported by the two rules above.
+    const globs = ctx.config.paths.testConfig.map((g) => g.toLowerCase());
+    const setup = ctx.testSetup ?? {};
+    const loader = (p) => (Object.hasOwn(setup, p.toLowerCase()) ? setup[p.toLowerCase()] : null);
+    const isConfig = (p) => p != null && (matchesAny(p.toLowerCase(), globs) || loader(p) !== null);
+    const reported = (f) => f.status !== 'A' && (isTest(ctx, f.path) || isTest(ctx, f.oldPath));
+    const hit = ctx.files.filter((f) => !reported(f) && (isConfig(f.path) || isConfig(f.oldPath)));
+    return first(hit, (f) => {
+      const p = isConfig(f.path) ? f.path : f.oldPath;
+      const via = matchesAny(p.toLowerCase(), globs) ? null : loader(p);
+      return via ? `edits test setup ${p}, which ${via} loads` : `edits test config ${p}`;
+    });
+  },
   function skipMarkerAdded(ctx) {
     const hit = Object.entries(ctx.addedLines ?? {}).filter(([, lines]) => lines.some((l) => SKIP_MARKER.test(l)));
     return first(hit, ([p]) => `adds a skip/only marker in ${p}`);
@@ -122,7 +150,9 @@ export const TAMPER_RULES = [
   function kindLabelMismatch(ctx) {
     if (!ctx.kind) return null;
     const actual = family(ctx.kind);
-    const wrong = claimedKinds(ctx.claims ?? {}).filter(([k]) => k !== actual);
+    // The one mismatch that is not tamper: see missingTest above.
+    const excused = (k) => ctx.kind === 'refactor' && k === 'change';
+    const wrong = claimedKinds(ctx.claims ?? {}).filter(([k]) => k !== actual && !excused(k));
     return first(wrong, ([k, src]) => `claims ${k === 'change' ? 'feature/fix' : k} (${src}) but paths say ${ctx.kind}`);
   },
   function diffTooLarge(ctx) {

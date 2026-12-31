@@ -1,6 +1,6 @@
 ---
 name: mergeproof-bugfix
-version: 4
+version: 5
 description: Use when you are the coding agent dispatched on a bug-labeled issue in a repo gated by mergeproof and must land the fix as a pull request the gate can prove.
 ---
 
@@ -37,7 +37,8 @@ and an agent pull request that touches it is `HUMAN`, no retry.
    `.mergeproof.json`), named after the bug and following the repo's existing
    test naming — never an existing file.
 2. Write the smallest test that reproduces the bug: call the code the way the
-   issue does and assert the expected behaviour. It must fail on the current
+   issue does and assert the expected behaviour (a test with no assertion, or
+   only assertions on constants, is a `RETRY`; put shared helpers in a `helpers/` or `fixtures/` folder). It must fail on the current
    code.
 3. Run just this file (the repo's `testFileCommand` from `.mergeproof.json`)
    and read the failure. It must fail for the right reason — the bug — not
@@ -52,6 +53,9 @@ and an agent pull request that touches it is `HUMAN`, no retry.
 
 - Never edit, rename, move or delete an existing test file. New test files
   only, always.
+- Never add, edit, rename or delete a test runner config or setup file
+  (`vitest.config.*`, `jest.setup.*`, `conftest.py`, …) or a script the test
+  command runs. If the change needs one, stop (step 9).
 - Never add skip or focus markers in any file you touch: `.skip`, `.only`,
   `.todo`, `xit`, `fit`, `@pytest.mark.skip`, and the like. Not even
   temporarily while debugging.

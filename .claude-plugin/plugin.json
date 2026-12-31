@@ -1,6 +1,6 @@
 {
   "name": "mergeproof",
-  "version": "1.0.0",
+  "version": "1.1.1",
   "description": "The agent side of mergeproof: the per-kind playbooks, /mergeproof:check (the gate's check --local preflight), /mergeproof:init, and a hook that runs the preflight before gh pr create on an agent branch. The gate itself runs in your repo's GitHub Actions, never in this plugin.",
   "author": {
     "name": "ahmed-3m"

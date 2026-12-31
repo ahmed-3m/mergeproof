@@ -7,6 +7,7 @@
 
 export const REASON_CODES = Object.freeze([
   'NO_NEW_TEST',
+  'NO_ASSERTION',
   'NEW_TEST_PASSES_ON_BASE',
   'FLAKY_ON_BASE',
   'FAILS_ON_HEAD',
@@ -16,7 +17,13 @@ export const REASON_CODES = Object.freeze([
   'CI_RED',
   'REFACTOR_CHANGES_TESTS',
   'DIFF_UNCOVERED',
+  'REFACTOR_UNCOVERED',
+  'REFACTOR_UNMEASURED',
 ]);
+
+// Codes that hold a proven refactor for a human instead of failing its proof:
+// they travel in the verdict file with `proven: true`, never with a RETRY.
+export const HOLD_CODES = Object.freeze(['REFACTOR_UNCOVERED', 'REFACTOR_UNMEASURED']);
 
 // The parameters each code carries beyond `code` itself. `path` names a test
 // file, `n`/`m` are run counts (failed/passed out of m runs), `pct`/`minPct`
@@ -25,6 +32,7 @@ export const REASON_PARAMS = Object.freeze(
   Object.fromEntries(
     Object.entries({
       NO_NEW_TEST: [],
+      NO_ASSERTION: ['path'],
       NEW_TEST_PASSES_ON_BASE: ['path'],
       FLAKY_ON_BASE: ['path', 'n', 'm'],
       FAILS_ON_HEAD: ['path'],
@@ -34,6 +42,8 @@ export const REASON_PARAMS = Object.freeze(
       CI_RED: [],
       REFACTOR_CHANGES_TESTS: [],
       DIFF_UNCOVERED: ['pct', 'minPct'],
+      REFACTOR_UNCOVERED: ['pct', 'minPct'],
+      REFACTOR_UNMEASURED: [],
     }).map(([code, params]) => [code, Object.freeze(params)]),
   ),
 );
@@ -48,6 +58,7 @@ const CHECKS = Object.freeze({ path: isPath, n: isCount, m: isCount, pct: isPct,
 // gate's wording frozen; this table is now its only source).
 const TEXTS = Object.freeze({
   NO_NEW_TEST: () => 'no new test file to prove the change',
+  NO_ASSERTION: ({ path }) => `new test ${path} asserts nothing about the change`,
   NEW_TEST_PASSES_ON_BASE: ({ path }) => `new test ${path} passes on base, so it proves nothing`,
   FLAKY_ON_BASE: ({ path, n, m }) => `new test ${path} is flaky on base (failed ${n}/${m})`,
   FAILS_ON_HEAD: ({ path }) => `new test ${path} fails on head`,
@@ -57,6 +68,8 @@ const TEXTS = Object.freeze({
   CI_RED: () => 'CI is red',
   REFACTOR_CHANGES_TESTS: () => 'a refactor must not change test files',
   DIFF_UNCOVERED: ({ pct, minPct }) => `diff line coverage is ${pct}% (needs ${minPct}%)`,
+  REFACTOR_UNCOVERED: ({ pct, minPct }) => `existing tests run ${pct}% of the added lines (needs ${minPct}%)`,
+  REFACTOR_UNMEASURED: () => 'could not measure whether existing tests run the added lines',
 });
 
 /**

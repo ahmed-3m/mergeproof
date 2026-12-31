@@ -1,9 +1,11 @@
-import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import * as nodeModule from 'node:module';
 import { isAbsolute, join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 // Diff-line coverage for Node repos, with zero dependencies (PROTOTYPE.md
-// constraint 1). `proof.minDiffCoverage` turns it on; the pieces:
+// constraint 1). `proof.minDiffCoverage` and `proof.minRefactorCoverage`
+// use it; the pieces:
 //
 //   addedLineNumbers   a unified diff (git.diff, -U0 or with context) → the
 //                      1-based head line numbers each file gained
@@ -13,6 +15,11 @@ import { fileURLToPath } from 'node:url';
 //   computeDiffCoverage  the two above + the PR's changed source files →
 //                      { total, covered, ratio } over the ADDED executable
 //                      lines only
+//
+//   measureAddedLines   the same share for refactors (proof.minRefactorCoverage),
+//                      stricter: data that does not fit the file on disk is
+//                      not used, and a line that starts a never-called
+//                      function does not count as run
 //
 // Everything here is in the gate's import closure, so it may only use
 // relative and node: imports, and it never runs PR code: it reads files the
@@ -84,6 +91,65 @@ function executableLineNumbers(text) {
       if (t === '' || t.startsWith('//') || CLOSE_ONLY.test(t)) return;
       lines.add(i + 1);
     });
+  return lines;
+}
+
+// JavaScript also ends a line at a lone CR, U+2028 and U+2029; git and this
+// module do not, so code after one would hide behind a `//` on "the same" line.
+const HIDDEN_NEWLINE = /\r(?!\n)|[\u2028\u2029]/;
+
+/**
+ * Lines that look like comments, without parsing JavaScript to be sure: those
+ * inside `/* ... *\/`, and `//` lines that may really sit in a block comment,
+ * a template, JSX text (`// <Run />`) or a continued string and run code. measureAddedLines counts one
+ * only when it did NOT run, so a comment can never raise the share and code
+ * dressed as a comment can never disappear from it.
+ */
+function commentLikeLines(text) {
+  // One pass over a line: what is left without comments and strings, and
+  // whether it ends inside a block comment. A quote nothing closes is a plain
+  // character (an apostrophe in a regex or in JSX text).
+  const strip = (line, inBlock) => {
+    let code = '';
+    let i = 0;
+    if (inBlock) {
+      const end = line.indexOf('*/');
+      if (end === -1) return { code, inBlock };
+      i = end + 2;
+    }
+    const unclosed = new Set();
+    while (i < line.length) {
+      const c = line[i];
+      if (c === '/' && line[i + 1] === '*') {
+        const end = line.indexOf('*/', i + 2);
+        if (end === -1) return { code, inBlock: true };
+        i = end + 2;
+        continue;
+      }
+      if ((c === "'" || c === '"' || c === '`') && !unclosed.has(c)) {
+        let end = i + 1;
+        while (end < line.length && line[end] !== c) end += line[end] === '\\' ? 2 : 1;
+        if (end < line.length) i = end;
+        else unclosed.add(c);
+      }
+      code += c;
+      i++;
+    }
+    return { code, inBlock: false };
+  };
+  const lines = new Set();
+  let inBlock = false;
+  let previous = '';
+  text.split('\n').forEach((raw, i) => {
+    const t = raw.trim();
+    const slashes = !inBlock && t.startsWith('//');
+    if (slashes && (/\*\/|[`{<]/.test(t) || previous.endsWith('\\'))) lines.add(i + 1);
+    previous = t;
+    if (t === '' || slashes) return;
+    const rest = strip(t, inBlock);
+    inBlock = rest.inBlock;
+    if (rest.code.trim() === '' || t.startsWith('//')) lines.add(i + 1); // `// */ run()` closes the block
+  });
   return lines;
 }
 
@@ -168,6 +234,49 @@ function coveredInScript(script, text) {
   return covered;
 }
 
+/** Source files whose execution V8 can report. */
+export const MEASURABLE = /\.[cm]?[jt]sx?$/;
+
+// Did V8 run this very text? vitest, tsx and other transforms run a rewritten
+// copy under the original URL, whose offsets mean nothing in the file on disk.
+// The module's own range spans the whole script, so its end gives the length
+// away. Node's own type stripping keeps every offset and appends a sourceURL
+// comment of known length.
+function ranAsWritten(script, text) {
+  let end = -1;
+  for (const fn of script?.functions ?? []) for (const r of fn?.ranges ?? []) if (r?.startOffset === 0) end = Math.max(end, r.endOffset);
+  return end === text.length || (/\.[cm]?ts$/.test(script.url) && end === text.length + `\n\n//# sourceURL=${script.url}`.length);
+}
+
+// The lines of a TypeScript file that Node erases before it runs it: interfaces,
+// type aliases, `import type`. V8 reports them as run with the module, though
+// nothing on them can run. Node's own stripper leaves blanks (or a lone `;`)
+// in their place. Null when that cannot be told: a Node without the stripper,
+// or a file it does not take.
+function erasedLines(text) {
+  if (typeof nodeModule.stripTypeScriptTypes !== 'function') return null;
+  const { emitWarning } = process;
+  process.emitWarning = () => {}; // "stripTypeScriptTypes is an experimental feature"
+  try {
+    const stripped = nodeModule.stripTypeScriptTypes(text);
+    if (stripped.length !== text.length || stripped.split('\n').length !== text.split('\n').length) return null;
+    const left = executableLineNumbers(stripped);
+    return new Set([...executableLineNumbers(text)].filter((line) => !left.has(line)));
+  } catch {
+    return null;
+  } finally {
+    process.emitWarning = emitWarning;
+  }
+}
+
+// Lines on which a function that never ran begins. `export const f = () => x`
+// does execute on import, but nothing the function does was tested.
+function uncalledFunctionLines(script, text) {
+  const spans = lineSpans(text);
+  const starts = (script?.functions ?? []).map((fn) => fn?.ranges?.[0]).filter((r) => r?.count === 0).map((r) => r.startOffset);
+  return new Set(starts.map((at) => spans.findIndex(([ls, le]) => at >= ls && at <= le) + 1));
+}
+
 // A repo-relative POSIX path for a V8 script URL, or null: `node:` internals,
 // node_modules, and anything outside repoRoot never count. Both sides are
 // realpathed before comparing: Node's ESM loader resolves a module's real
@@ -198,7 +307,7 @@ function repoPathOf(url, base, realBase) {
 }
 
 function readSource(path) {
-  return existsSync(path) ? readFileSync(path, 'utf8') : null;
+  return statSync(path, { throwIfNoEntry: false })?.isFile() ? readFileSync(path, 'utf8') : null;
 }
 
 /** realpath of the tree root for URL comparison; the path itself when absent. */
@@ -218,9 +327,11 @@ function realRoot(repoRoot) {
  * any process counts.
  * @param {Array<object>} v8JsonObjects parsed V8 coverage JSON blobs
  * @param {string} repoRoot the tree the tests ran in (files are read from it)
+ * @param {{ inexact?: Set<string> }} [strict] measureAddedLines' stricter
+ *   reading; the paths whose data was not usable are added to `inexact`
  * @returns {Record<string, { covered: Set<number>, executable: Set<number> }>}
  */
-export function coveredLinesFromV8(v8JsonObjects, repoRoot) {
+export function coveredLinesFromV8(v8JsonObjects, repoRoot, { inexact = null } = {}) {
   const files = new Map();
   const realBase = realRoot(repoRoot);
   for (const blob of v8JsonObjects ?? []) {
@@ -229,15 +340,26 @@ export function coveredLinesFromV8(v8JsonObjects, repoRoot) {
       if (!path) continue;
       const text = readSource(join(repoRoot, path));
       if (text === null) continue;
+      if (inexact && !ranAsWritten(script, text)) {
+        inexact.add(path);
+        continue;
+      }
+      const uncalled = inexact ? uncalledFunctionLines(script, text) : null;
       let entry = files.get(path);
       if (!entry) {
-        entry = { covered: new Set(), executable: executableLineNumbers(text) };
+        const erased = inexact && /\.[cm]?ts$/.test(path) ? erasedLines(text) : new Set();
+        if (erased === null) {
+          inexact.add(path);
+          continue;
+        }
+        entry = readLines(text, inexact !== null);
+        for (const line of erased) entry.executable.delete(line);
         files.set(path, entry);
       }
       // Only executable lines can be "covered": blank, comment and lone-brace
       // lines ride along on whatever outer range contains them.
       for (const line of coveredInScript(script, text)) {
-        if (entry.executable.has(line)) entry.covered.add(line);
+        if (entry.executable.has(line) && !uncalled?.has(line)) entry.covered.add(line);
       }
     }
   }
@@ -257,21 +379,76 @@ export function coveredLinesFromV8(v8JsonObjects, repoRoot) {
  *   when nothing executable was added.
  */
 export function computeDiffCoverage({ addedLinesByFile, sourceFiles, v8Coverage, repoRoot }) {
-  const loaded = coveredLinesFromV8(v8Coverage, repoRoot);
+  return countAdded(coveredLinesFromV8(v8Coverage, repoRoot), { addedLinesByFile, sourceFiles, repoRoot });
+}
+
+/** A file's executable lines, none covered yet; `strict` adds the comment-like ones. */
+function readLines(text, strict) {
+  const commentLike = strict ? commentLikeLines(text) : new Set();
+  return { covered: new Set(), executable: new Set([...executableLineNumbers(text), ...commentLike]), commentLike };
+}
+
+function countAdded(loaded, { addedLinesByFile, sourceFiles, repoRoot, strict = false }) {
   let total = 0;
   let covered = 0;
   for (const file of sourceFiles ?? []) {
     const added = addedLinesByFile?.[file];
     if (!added || added.length === 0) continue;
-    const entry = loaded[file];
+    // A link, or anything else that is no regular file, has no lines of its own
+    // to run: what was added counts as not run.
+    const path = join(repoRoot, file);
+    if (!lstatSync(path, { throwIfNoEntry: false })?.isFile()) {
+      total += added.length;
+      continue;
+    }
     // A file no run loaded: read it here (the worktree still exists) so its
     // added executable lines still count — all of them uncovered.
-    const executable = entry ? entry.executable : executableLineNumbers(readSource(join(repoRoot, file)) ?? '');
+    const entry = loaded[file] ?? readLines(readSource(path) ?? '', strict);
     for (const line of added) {
-      if (!executable.has(line)) continue;
+      const ran = entry.covered.has(line);
+      if (!entry.executable.has(line) || (ran && entry.commentLike.has(line))) continue;
       total++;
-      if (entry?.covered.has(line)) covered++;
+      if (ran) covered++;
     }
   }
   return { total, covered, ratio: total === 0 ? 1 : covered / total };
+}
+
+/**
+ * computeDiffCoverage for refactors (proof.minRefactorCoverage), plus whether
+ * the answer can be trusted. Not measured: no usable data at all (a runner
+ * that is not Node, or one that transforms every file), or a changed file that
+ * only ran transformed. A changed file nothing loaded is measured, at 0%.
+ * Also not measured, whatever ran: a changed file whose added lines cannot be
+ * told (the diff shows another number than `addedCounts`, git's own count; a
+ * line terminator only JavaScript knows; a symlink).
+ * @returns {{ total: number, covered: number, ratio: number, measured: boolean }}
+ */
+export function measureAddedLines({ addedLinesByFile, addedCounts = {}, sourceFiles, v8Coverage, repoRoot }) {
+  const inexact = new Set();
+  const loaded = coveredLinesFromV8(v8Coverage, repoRoot, { inexact });
+  const counted = countAdded(loaded, { addedLinesByFile, sourceFiles, repoRoot, strict: true });
+  const unclear = (sourceFiles ?? []).some((f) => {
+    const added = addedLinesByFile?.[f]?.length ?? 0;
+    if (added !== (addedCounts[f] ?? added)) return true;
+    const path = join(repoRoot, f);
+    const stat = lstatSync(path, { throwIfNoEntry: false }); // the link itself, also when it dangles
+    if (!stat) return added > 0; // else deleted
+    return !stat.isFile() || (added > 0 && HIDDEN_NEWLINE.test(readSource(path)));
+  });
+  const blind = Object.keys(loaded).length === 0 || (sourceFiles ?? []).some((f) => inexact.has(f) && !loaded[f] && addedLinesByFile?.[f]?.length > 0);
+  return { ...counted, measured: !unclear && (counted.total === 0 || !blind) };
+}
+
+/** A minimum share as the whole percentage shown to people; a ratio below it always floors to less. */
+export const minPercent = (min) => Math.ceil(min * 100 - 1e-9);
+
+/**
+ * Why a proven refactor still needs a human, or null. `seen` is what
+ * measureAddedLines returned; nothing at all counts as not measured.
+ */
+export function refactorHold(seen, min) {
+  if (!(min > 0)) return null;
+  if (!seen?.measured) return { code: 'REFACTOR_UNMEASURED' };
+  return seen.total > 0 && seen.ratio < min ? { code: 'REFACTOR_UNCOVERED', pct: Math.floor(seen.ratio * 100), minPct: minPercent(min) } : null;
 }

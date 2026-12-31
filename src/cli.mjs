@@ -30,7 +30,7 @@ Usage:
                   [--agent <name>] [--model <name>] [--base-url <url>] [--bot-login <login>]
                   [--ci-workflow <name>] [--install-command <cmd>] [--test-command <cmd>]
                   [--test-file-command <cmd>]
-                                                  install mergeproof into this repo (M2)
+                                                  install mergeproof into this repo
   mergeproof dispatch <issue-number> --harness agy [--model <label>] [--vouch <digest>] [--dry-run]
                                                    run a local coding agent on an issue (maintainer machine; never the gate)
   mergeproof loop --harness <claude|gemini|agy|opencode> --model <label> --issue-file <path> --skill-file <path> --handoff <dir>
@@ -73,6 +73,14 @@ export async function main(argv) {
   if (!Object.hasOwn(COMMANDS, cmd)) {
     console.error(`mergeproof: unknown command "${cmd}"\n\n${USAGE}`);
     return EXIT_CODES.USAGE;
+  }
+
+  // `mergeproof <command> --help` prints the usage instead of failing on an
+  // unknown flag. Only right after the command: exit 0 is also MERGE, and the
+  // workflows always pass the PR URL or verdict file first.
+  if (rest[0] === '--help' || rest[0] === '-h') {
+    console.log(USAGE);
+    return 0;
   }
 
   try {
