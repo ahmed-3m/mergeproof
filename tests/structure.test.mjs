@@ -4,6 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, existsSync, readdirSync } from 'node:fs';
 import { dirname, relative, resolve, sep } from 'node:path';
+import { matchesAny } from '../src/glob.mjs';
 import { VERSION } from '../src/version.mjs';
 
 const PKG = JSON.parse(readFileSync(resolve('package.json'), 'utf8'));
@@ -130,3 +131,15 @@ for (const entry of ['src/commands/check.mjs', 'src/commands/apply.mjs', 'src/co
     assert.deepEqual(bare, [], 'only relative and node: imports');
   });
 }
+
+// An agent PR may not merge on its own when it touches code its verdict depends
+// on. The list in .mergeproof.json is explicit, so a new gate module fails here
+// until it is added.
+test('paths.humanOnly covers every module the gate loads', () => {
+  const { humanOnly } = JSON.parse(readFileSync(resolve('.mergeproof.json'), 'utf8')).paths;
+  // cli.mjs imports every command lazily, so its closure is the whole package:
+  // the entry points and the release check are named instead.
+  const files = new Set(['bin/mergeproof.mjs', 'src/cli.mjs', 'scripts/check-release.mjs']);
+  for (const entry of ['src/commands/check.mjs', 'src/commands/apply.mjs']) for (const f of importClosure(entry).files) files.add(f);
+  assert.deepEqual([...files].filter((f) => !matchesAny(f, humanOnly)).sort(), []);
+});
