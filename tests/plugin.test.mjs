@@ -177,6 +177,26 @@ test('findPullRequest reads the cd targets and the --base of the PR command', ()
   assert.notEqual(findPullRequest('echo "x `gh pr create`"'), null);
   assert.equal(findPullRequest('echo "$(echo gh pr create)"'), null);
   assert.equal(findPullRequest("echo \"$(cat <<'EOF'\ngh pr create\nEOF\n)\""), null);
+  // An unquoted substitution is part of its command: the flags after it count.
+  for (const body of ['"$(cat <<\'EOF\'\ndon\'t (break\nEOF\n)"', '"$(cat <<EOF\ndon\'t\nEOF)"', '"$(echo "a \'b" # don\'t\n)"', '"`echo \\"x\\"`"', "$'don\\'t'", '$((1 + (2)))']) {
+    const pr = findPullRequest(`gh pr create --body ${body} --base dev --head other`);
+    assert.deepEqual([pr.base, pr.head, pr.unknown], ['dev', 'other', null], body);
+  }
+  assert.equal(findPullRequest('gh pr create --body-file <(echo hi) --base dev').base, 'dev');
+  assert.deepEqual(findPullRequest('make && cd b $(true) && gh pr create').cds, ['b']);
+  assert.equal(findPullRequest('false || cd b"$(true)"; gh pr create').unknown, 'cd b$(true)');
+  // Unquoted, an expansion can add flags of its own, wherever it stands.
+  for (const [args, word] of [['$FLAGS', '$FLAGS'], ['--title $T', '$T'], ['--body $(printf body) --base dev', '$(printf body)'], ['--body `cat f`', '`cat f`'], ['"$@"', '$@'], ['"${args[@]}"', '${args[@]}']]) {
+    assert.equal(findPullRequest(`gh pr create ${args}`).unknown, `the unquoted ${word}`, args);
+  }
+  assert.equal(findPullRequest('gh pr create --body "$BODY" --title "${T}" --base dev').unknown, null);
+  // GH_REPO set for the command, or earlier in the same shell.
+  for (const cmd of ['GH_REPO=o/r gh pr create', 'env GH_REPO=o/r gh pr create', 'export GH_REPO=o/r; gh pr create', 'export A=1 GH_REPO="o/r" && gh pr create', 'GH_REPO=o/r; gh pr create']) {
+    assert.equal(findPullRequest(cmd).ghRepo, 'o/r', cmd);
+  }
+  for (const cmd of ['GH_REPO=o/r gh pr view; gh pr create', '(export GH_REPO=o/r); gh pr create', 'echo GH_REPO=o/r; gh pr create']) {
+    assert.equal(findPullRequest(cmd).ghRepo, undefined, cmd);
+  }
   // An earlier git command that can move HEAD is named; a push is not.
   assert.equal(findPullRequest("git add -A && git commit -m 'fix: x' && git push && gh pr create").movesHead, 'git commit');
   assert.equal(findPullRequest('git -C . checkout x; gh pr create').movesHead, 'git checkout');
@@ -306,6 +326,9 @@ test('preflight checks the repository and base the PR command targets', (t) => {
     assert.match(skipped(`gh pr create --head ${head}`), /--head .* opens the branch as it is on GitHub/, head);
   }
   assert.match(skipped('gh pr create --repo upstream/x'), /--repo upstream\/x: cannot tell which remote/);
+  assert.match(skipped('GH_REPO=upstream/x gh pr create'), /GH_REPO is set to upstream\/x/);
+  assert.match(preflight(bash('gh pr create', other.dir), { ...deps, env: { GH_REPO: 'upstream/x' } }).warning, /GH_REPO is set to upstream\/x/);
+  assert.match(skipped('gh pr create $FLAGS'), /cannot resolve the unquoted \$FLAGS before it runs/);
   assert.equal(checks.length, 2);
 
   // With several remotes, --base is looked up on the one gh resolves.

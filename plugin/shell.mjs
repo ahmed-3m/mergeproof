@@ -6,7 +6,7 @@
 // It is no shell. Anything it cannot read for sure (a `cd "$DIR"`, a
 // `--base "$B"`) is reported as unknown, and the hook then fails open.
 
-const OPERATORS = new Set([';', '&', '|', '(', ')', '`', '\n']);
+const OPERATORS = new Set([';', '&', '|', '(', ')', '\n']);
 // Words that run the rest of the line as the command.
 const PREFIXES = new Set(['{', '!', 'time', 'command', 'exec', 'env', 'nohup']);
 // Reserved words a command may follow (`then gh pr create`), and the words that
@@ -18,17 +18,26 @@ const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
 
 /**
  * Split a shell line into simple commands. Each is
- * { words: [{ text, dynamic }], sep } where `dynamic` marks a word with a
- * `$` or backtick expansion and `sep` is the operator that ended it.
+ * { words: [{ text, dynamic, split }], sep } where `dynamic` marks a word with
+ * a `$` or backtick expansion, `split` one whose expansion can become several
+ * words (unquoted, or "$@"), and `sep` is the operator that ended it. The
+ * commands of a substitution come before the command it is part of, between a
+ * `$(` and a `)` entry.
  */
 export function splitCommands(line) {
+  return readCommands(String(line), 0, false).commands;
+}
+
+// Read commands from `start` to the end of `s`, or, `nested`, to the `)` that
+// closes the substitution it is in: { commands, end } with that `)`'s index.
+function readCommands(s, start, nested) {
   const commands = [];
   let words = [];
-  let word = null; // { text, dynamic }
+  let word = null; // { text, dynamic, split }
   let dropNext = false; // the next word is a redirection target
   const heredocs = []; // delimiters whose bodies start after the next newline
-  const s = String(line);
-  let i = 0;
+  let depth = 0; // subshells open inside a nested read
+  let i = start;
 
   const endWord = () => {
     if (word === null) return;
@@ -39,15 +48,32 @@ export function splitCommands(line) {
   const endCommand = (sep) => {
     endWord();
     // Every operator is kept, even with no words before it: subshell edges so a
-    // reader can pair each opener with its closer (a backtick both opens and
-    // closes), and the `;`, `&&` or `|` after a `)` so the list around it reads
-    // right (`(x) && cd a; ...`). A newline right after `&&`, `||` or `|` only
-    // continues the line, so it ends nothing.
+    // reader can pair each opener with its closer, and the `;`, `&&` or `|`
+    // after a `)` so the list around it reads right (`(x) && cd a; ...`).
+    // A newline right after `&&`, `||` or `|` only continues the line, so it
+    // ends nothing.
     const continued = sep === '\n' && words.length === 0 && ['&&', '||', '|'].includes(commands.at(-1)?.sep);
     if ((words.length > 0 || sep !== null) && !continued) commands.push({ words, sep });
     words = [];
   };
-  const chars = () => (word ??= { text: '', dynamic: false });
+  const chars = () => (word ??= { text: '', dynamic: false, split: false });
+  // A substitution (`$( )`, backticks, `<( )`) at i, whose body starts at
+  // `from`: its commands run first, in a subshell, and it stays part of the word.
+  const substitution = (from, split) => {
+    let end;
+    let inner;
+    if (s[i] === '`') {
+      end = from;
+      while (end < s.length && s[end] !== '`') end += s[end] === '\\' ? 2 : 1;
+      inner = readCommands(s.slice(from, end).replace(/\\([\\`$])/g, '$1'), 0, false).commands;
+    } else ({ commands: inner, end } = readCommands(s, from, true));
+    commands.push({ words: [], sep: '$(' }, ...inner, { words: [], sep: ')' });
+    const w = chars();
+    w.text += s.slice(i, end + 1);
+    w.dynamic = true;
+    if (split) w.split = true;
+    i = end + 1;
+  };
 
   while (i < s.length) {
     const c = s[i];
@@ -69,23 +95,22 @@ export function splitCommands(line) {
         if (s[i] === '\\' && i + 1 < s.length && '"\\$`\n'.includes(s[i + 1])) {
           if (s[i + 1] !== '\n') w.text += s[i + 1];
           i += 2;
-        } else if ((s[i] === '$' && s[i + 1] === '(' && s[i + 2] !== '(') || s[i] === '`') {
-          // A command substitution inside quotes still runs: read its
-          // commands as a subshell, ahead of the command it feeds.
-          const open = s[i] === '`' ? 1 : 2;
-          const end = substitutionEnd(s, i + open, s[i] === '`');
-          commands.push({ words: [], sep: '(' }, ...splitCommands(s.slice(i + open, end)), { words: [], sep: ')' });
-          w.dynamic = true;
-          w.text += s.slice(i, end + 1);
-          i = end + 1;
-        } else {
-          if (s[i] === '$') w.dynamic = true;
+        } else if (s[i] === '`') substitution(i + 1, false);
+        else if (s[i] === '$' && s[i + 1] === '(' && s[i + 2] !== '(') substitution(i + 2, false);
+        else {
+          if (s[i] === '$') {
+            w.dynamic = true;
+            // "$@" and "${args[@]}" are several words even in quotes.
+            if (/^\$(@|\{(@|\w+\[@\]))/.test(s.slice(i, i + 200))) w.split = true;
+          }
           w.text += s[i++];
         }
       }
       i++;
     } else if (c === '#' && word === null) {
       while (i < s.length && s[i] !== '\n') i++;
+    } else if ((c === '<' || c === '>') && s[i + 1] === '(') {
+      substitution(i + 2, false); // a process substitution: one file name
     } else if (c === '<' || c === '>') {
       // A bare file-descriptor number before it ("2>") belongs to the redirection.
       if (word !== null && /^\d+$/.test(word.text) && !word.dynamic) word = null;
@@ -114,16 +139,43 @@ export function splitCommands(line) {
         }
       }
       dropNext = true;
-    } else if (c === '$') {
-      chars().dynamic = true;
-      chars().text += c;
+    } else if (c === '`') {
+      substitution(i + 1, true);
+    } else if (c === '$' && s[i + 1] === "'") {
+      // $'...': a literal in which a backslash escapes, also a quote.
+      const w = chars();
+      for (i += 2; i < s.length && s[i] !== "'"; i++) {
+        if (s[i] === '\\') {
+          w.dynamic = true; // escapes are not decoded
+          w.text += s[i++];
+        }
+        w.text += s[i] ?? '';
+      }
       i++;
+    } else if (c === '$' && s[i + 1] === '(' && s[i + 2] !== '(') {
+      substitution(i + 2, true);
+    } else if (c === '$') {
+      const w = chars();
+      w.dynamic = true;
+      if (/[\w{@*]/.test(s[i + 1] ?? '')) w.split = true;
+      if (s[i + 1] === '(') {
+        // $(( ... )): arithmetic, no commands.
+        const end = arithmeticEnd(s, i + 1);
+        w.text += s.slice(i, end);
+        i = end;
+      } else {
+        w.text += c;
+        i++;
+      }
     } else if (c === '&' && s[i + 1] === '>') {
       // `&>file`, `&>>file`: both output streams to a file, not the background.
       endWord();
       i += s[i + 2] === '>' ? 3 : 2;
       dropNext = true;
     } else if (OPERATORS.has(c)) {
+      if (nested && c === ')' && depth === 0) break;
+      if (c === '(') depth++;
+      if (c === ')') depth--;
       let sep = c;
       if ((c === '&' || c === '|') && s[i + 1] === c) sep = c + c;
       endCommand(sep);
@@ -138,6 +190,11 @@ export function splitCommands(line) {
             if (end === -1) end = s.length;
             let body = s.slice(i, end).replace(/\r$/, '');
             if (strip) body = body.replace(/^\t+/, '');
+            // `$(cat <<EOF ... EOF)`: bash ends the body there, with a warning.
+            if (nested && body.startsWith(`${delim})`)) {
+              i = s.indexOf(`${delim})`, i) + delim.length;
+              break;
+            }
             i = end + 1;
             if (body === delim) break;
           }
@@ -152,46 +209,30 @@ export function splitCommands(line) {
     }
   }
   endCommand(null);
-  return commands;
+  return { commands, end: i };
 }
 
-// Where a `$( ... )` (or a backtick substitution) that starts at `from` ends:
-// the index of its closing `)` or backtick, or the end of the line.
-function substitutionEnd(s, from, backtick) {
-  let depth = 1;
-  let i = from;
-  while (i < s.length) {
-    const c = s[i];
-    if (c === '\\') i += 2;
-    else if (backtick) {
-      if (c === '`') return i;
-      i++;
-    } else if (c === "'") {
-      const end = s.indexOf("'", i + 1);
-      i = end === -1 ? s.length : end + 1;
-    } else if (c === '"') {
-      i++;
-      while (i < s.length && s[i] !== '"') i += s[i] === '\\' ? 2 : 1;
-      i++;
-    } else {
-      if (c === '(') depth++;
-      if (c === ')' && --depth === 0) return i;
-      i++;
-    }
+// The index after the `)` that pairs with the `(` at `from`, or the end of the line.
+function arithmeticEnd(s, from) {
+  let depth = 0;
+  for (let i = from; i < s.length; i++) {
+    if (s[i] === '(') depth++;
+    if (s[i] === ')' && --depth === 0) return i + 1;
   }
   return s.length;
 }
 
 /**
  * The `gh pr create` (or `gh pr new`) the line runs, or null:
- *   { cds, base, head, repo, unknown, movesHead }
+ *   { cds, base, head, repo, unknown, movesHead, ghRepo? }
  * `cds` are the `cd`/`pushd` targets that run before it in the same shell, in
  * order. `base`, `head` and `repo` are its --base, --head and --repo values
  * (the last of each, as in gh) or null. `unknown` names what could not be
  * read for sure (a dynamic `cd`, a `cd` joined by `||` or inside an `if`,
- * loop or `case`, a dynamic flag value), or is null. `movesHead` names an
+ * loop or `case`, a dynamic flag value, an unquoted `$FLAGS`), or is null. `movesHead` names an
  * earlier `git` command that can move HEAD before the PR opens (`git commit`,
- * `git checkout`, ...), or is null.
+ * `git checkout`, ...), or is null. `ghRepo` is the GH_REPO value the line sets
+ * for it (`GH_REPO=o/r gh ...`, `export GH_REPO=o/r`), absent when it sets none.
  */
 export function findPullRequest(line) {
   if (typeof line !== 'string') return null;
@@ -209,7 +250,7 @@ export function findPullRequest(line) {
   let listCondCd = false;
   let listStart = 0; // cds.length when the list began: `... &` runs it in a subshell
   const LIST_END = new Set([';', '\n', '&', null]);
-  let inTick = false;
+  let ghRepo; // GH_REPO as set for the rest of the line
   let compound = 0; // how many `if`s, loops and `case`s are open here
   for (const { words, sep } of splitCommands(line)) {
     const before = prevSep;
@@ -217,13 +258,18 @@ export function findPullRequest(line) {
     if (before === '||') listOr = true;
     if (words.length > 0) {
       let k = 0;
+      let prefixRepo;
       while (k < words.length && (PREFIXES.has(words[k].text) || RESERVED.has(words[k].text) || ASSIGNMENT.test(words[k].text))) {
         if (COMPOUND_START.has(words[k].text)) compound++;
+        prefixRepo = ghRepoValue(words[k]) ?? prefixRepo;
         k++;
       }
       const [cmd, ...args] = words.slice(k);
       if (cmd && COMPOUND_START.has(cmd.text)) compound++;
       if (cmd && COMPOUND_END.has(cmd.text) && compound > 0) compound--;
+      // On its own or with `export`, GH_REPO=x holds for the rest of the line.
+      if (!cmd) ghRepo = prefixRepo ?? ghRepo;
+      else if (['export', 'declare', 'typeset'].includes(cmd.text)) for (const w of args) ghRepo = ghRepoValue(w) ?? ghRepo;
       const prFlags = cmd && /(^|[/\\])gh(\.exe)?$/i.test(cmd.text) ? prCreateFlags(args) : null;
       // A `cd` in a pipeline or in the background runs in a subshell: it moves nothing.
       const ownShell = before !== '|' && sep !== '|' && sep !== '&';
@@ -238,7 +284,8 @@ export function findPullRequest(line) {
       } else if (prFlags) {
         if (listCd && listOr) unknown ??= 'a cd joined by ||';
         const flags = createFlags(prFlags);
-        return { cds, base: flags.base, head: flags.head, repo: flags.repo, unknown: unknown ?? flags.unknown, movesHead };
+        const setRepo = prefixRepo ?? ghRepo;
+        return { cds, base: flags.base, head: flags.head, repo: flags.repo, unknown: unknown ?? flags.unknown, movesHead, ...(setRepo !== undefined && { ghRepo: setRepo }) };
       } else if (cmd && /(^|[/\\])git(\.exe)?$/i.test(cmd.text)) {
         movesHead ??= headMover(args);
       }
@@ -251,17 +298,19 @@ export function findPullRequest(line) {
       listCd = listOr = listCondCd = false;
       listStart = cds.length;
     }
-    // `( ... )`, `$( ... )` and backticks run in a subshell: whatever they
-    // change (directory, unknowns, the list around them) is gone when they end.
-    const opens = sep === '(' || (sep === '`' && !inTick);
-    const closes = sep === ')' || (sep === '`' && inTick);
-    if (sep === '`') inTick = !inTick;
-    if (opens) {
-      stack.push({ cds: [...cds], unknown, listCd, listOr, listCondCd, listStart, compound });
+    // `( ... )` and substitutions run in a subshell: whatever they change
+    // (directory, unknowns, the list around them) is gone when they end.
+    if (sep === '(' || sep === '$(') {
+      stack.push({ cds: [...cds], unknown, listCd, listOr, listCondCd, listStart, compound, ghRepo, before: sep === '$(' ? before : sep });
       listCd = listOr = listCondCd = false;
       listStart = cds.length;
+      prevSep = sep;
     }
-    if (closes && stack.length > 0) ({ cds, unknown, listCd, listOr, listCondCd, listStart, compound } = stack.pop());
+    if (sep === ')' && stack.length > 0) {
+      // After a substitution comes the command it is part of, joined to the
+      // list by the operator before both.
+      ({ cds, unknown, listCd, listOr, listCondCd, listStart, compound, ghRepo, before: prevSep } = stack.pop());
+    }
   }
   return null;
 }
@@ -282,6 +331,11 @@ function prCreateFlags(args) {
     else return null;
   }
   return null;
+}
+
+// The value of a `GH_REPO=value` word, or undefined.
+function ghRepoValue({ text }) {
+  return text.startsWith('GH_REPO=') ? text.slice('GH_REPO='.length) : undefined;
 }
 
 // The directory word of `cd`/`pushd` args: options first, `--` ends them.
@@ -317,10 +371,13 @@ const WANTED = new Set(['base', 'head', 'repo']);
 /**
  * --base, --head and --repo of `gh pr create`, read the way gh reads its
  * flags: option values are consumed whole (a `--title -Bdev` is a title), and
- * the last of each flag wins.
+ * the last of each flag wins. A word that can expand to several may hold any
+ * flag, so it makes the target unknown.
  */
 export function createFlags(words) {
   const out = { base: null, head: null, repo: null, unknown: null };
+  const splits = words.find((w) => w.split);
+  if (splits) out.unknown = `the unquoted ${splits.text.split('\n')[0].slice(0, 80)}`;
   const seen = {};
   const take = (name, value) => {
     if (WANTED.has(name)) seen[name] = value ?? { text: '', dynamic: false };

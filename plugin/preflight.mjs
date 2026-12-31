@@ -62,6 +62,7 @@ export const defaultDeps = {
   exists: existsSync,
   loadConfig,
   node: process.execPath,
+  env: process.env,
 };
 
 /**
@@ -118,6 +119,9 @@ export function preflight(input, deps = defaultDeps) {
   // (maybe in another owner's repository) holds on GitHub, not this HEAD.
   if (pr.head !== null) return skip(`gh pr create --head ${pr.head} opens the branch as it is on GitHub, which may not be this HEAD`);
   if (pr.repo !== null) return skip(`gh pr create --repo ${pr.repo}: cannot tell which remote it targets`);
+  // GH_REPO, set in the line or inherited, stands in for --repo.
+  const ghRepo = pr.ghRepo ?? deps.env?.GH_REPO;
+  if (ghRepo) return skip(`GH_REPO is set to ${ghRepo}: cannot tell which remote gh pr create targets`);
 
   const args = [BIN, 'check', '--local', '--json'];
   const base = resolveBase(root, branch, pr.base, deps);
