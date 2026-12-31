@@ -197,7 +197,9 @@ test('findPullRequest reads the cd targets and the --base of the PR command', ()
   }
   // One that may not run never clears an earlier value.
   assert.equal(findPullRequest('export GH_REPO=o/r; false && GH_REPO=; gh pr create').ghRepo, 'o/r');
-  for (const cmd of ['GH_REPO= gh pr create', 'GH_REPO=o/r gh pr view; gh pr create', '(export GH_REPO=o/r); gh pr create', 'echo GH_REPO=o/r; gh pr create']) {
+  // One on the gh command itself does.
+  assert.equal(findPullRequest('export GH_REPO=o/r; GH_REPO= gh pr create').ghRepo, '');
+  for (const cmd of ['GH_REPO=o/r gh pr view; gh pr create', '(export GH_REPO=o/r); gh pr create', 'echo GH_REPO=o/r; gh pr create']) {
     assert.equal(findPullRequest(cmd).ghRepo, undefined, cmd);
   }
   // An earlier git command that can move HEAD is named; a push is not.
@@ -333,6 +335,8 @@ test('preflight checks the repository and base the PR command targets', (t) => {
   for (const cmd of ['gh pr create', 'false && GH_REPO=; gh pr create']) {
     assert.match(preflight(bash(cmd, other.dir), { ...deps, env: { GH_REPO: 'upstream/x' } }).warning, /GH_REPO is set to upstream\/x/, cmd);
   }
+  assert.equal(preflight(bash('GH_REPO= gh pr create', other.dir), { ...deps, env: { GH_REPO: 'upstream/x' } }).decision, 'deny', 'cleared for gh: checked');
+  checks.pop();
   assert.match(skipped('gh pr create $FLAGS'), /cannot resolve the unquoted \$FLAGS before it runs/);
   assert.equal(checks.length, 2);
 

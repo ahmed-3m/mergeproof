@@ -234,7 +234,8 @@ function arithmeticEnd(s, from) {
  * loop or `case`, a dynamic flag value, an unquoted `$FLAGS`), or is null. `movesHead` names an
  * earlier `git` command that can move HEAD before the PR opens (`git commit`,
  * `git checkout`, ...), or is null. `ghRepo` is the GH_REPO value the line sets
- * for it (`GH_REPO=o/r gh ...`, `export GH_REPO=o/r`), absent when it sets none.
+ * for it (`GH_REPO=o/r gh ...`, `export GH_REPO=o/r`), '' when it clears it
+ * (`GH_REPO= gh ...`), absent when it sets none.
  */
 export function findPullRequest(line) {
   if (typeof line !== 'string') return null;
@@ -269,9 +270,10 @@ export function findPullRequest(line) {
       const [cmd, ...args] = words.slice(k);
       if (cmd && COMPOUND_START.has(cmd.text)) compound++;
       if (cmd && COMPOUND_END.has(cmd.text) && compound > 0) compound--;
-      // On its own or with `export`, GH_REPO=x holds for the rest of the line.
-      if (!cmd) ghRepo = prefixRepo ?? ghRepo;
-      else if (['export', 'declare', 'typeset'].includes(cmd.text)) for (const w of args) ghRepo = ghRepoValue(w) ?? ghRepo;
+      // On its own or with `export`, GH_REPO=x holds for the rest of the line. An
+      // empty one there may not run (`false && GH_REPO=; ...`), so it clears nothing.
+      if (!cmd) ghRepo = prefixRepo || ghRepo;
+      else if (['export', 'declare', 'typeset'].includes(cmd.text)) for (const w of args) ghRepo = ghRepoValue(w) || ghRepo;
       const prFlags = cmd && /(^|[/\\])gh(\.exe)?$/i.test(cmd.text) ? prCreateFlags(args) : null;
       // A `cd` in a pipeline or in the background runs in a subshell: it moves nothing.
       const ownShell = before !== '|' && sep !== '|' && sep !== '&';
@@ -286,6 +288,7 @@ export function findPullRequest(line) {
       } else if (prFlags) {
         if (listCd && listOr) unknown ??= 'a cd joined by ||';
         const flags = createFlags(prFlags);
+        // On the gh command itself it always holds, also when empty (gh: unset).
         const setRepo = prefixRepo ?? ghRepo;
         return { cds, base: flags.base, head: flags.head, repo: flags.repo, unknown: unknown ?? flags.unknown, movesHead, ...(setRepo !== undefined && { ghRepo: setRepo }) };
       } else if (cmd && /(^|[/\\])git(\.exe)?$/i.test(cmd.text)) {
@@ -335,10 +338,9 @@ function prCreateFlags(args) {
   return null;
 }
 
-// The value of a `GH_REPO=value` word, or undefined. An empty one counts as
-// none: it may not run (`false && GH_REPO=; ...`), so it never clears a value.
+// The value of a `GH_REPO=value` word, or undefined.
 function ghRepoValue({ text }) {
-  return text.startsWith('GH_REPO=') ? text.slice('GH_REPO='.length) || undefined : undefined;
+  return text.startsWith('GH_REPO=') ? text.slice('GH_REPO='.length) : undefined;
 }
 
 // The directory word of `cd`/`pushd` args: options first, `--` ends them.
