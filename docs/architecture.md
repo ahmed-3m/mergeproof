@@ -50,7 +50,7 @@ PR code runs inside the gate (the proof worktrees execute the PR's tests), so in
 | Changed paths | Kind |
 |---|---|
 | Any manifest or lockfile | `deps` |
-| Only docs | `docs` |
+| Only docs: files `paths.docs` matches that are text, tables (CSV), styles or media. Anything else there (`docs/tool.mjs`, `docs/Makefile`, `docs/index.html`, `docs/mkdocs.yml`, a file without an extension) is source | `docs` |
 | Source, no tests | `refactor` |
 | Source and tests | `feature`, or `bugfix` when the `--issue` has a label from `issueLabels.bugfix` |
 | Only tests, or nothing | none, so `HUMAN` |
@@ -89,7 +89,7 @@ Feature and bugfix changes get the same count check: their base worktree carries
 - TypeScript lines that Node erases before it runs the file (interfaces, type aliases, `import type`) do not count at all, although V8 reports them as run. Node's own stripper finds them; a file it cannot process, or a Node without it, is a hold.
 - A file whose added lines cannot be told is a hold: the diff shows another number of lines than git counts, the file has a line terminator only JavaScript knows (a lone CR, U+2028, U+2029), or it is a symlink.
 
-Only added lines count: a refactor that adds nothing executable (plain `//` comments, deletions) is not held. The gate job passes the reason (`REFACTOR_UNCOVERED` with its percentages, or `REFACTOR_UNMEASURED`) in the verdict file next to `proven: true`; `apply` renders it, and refuses a file that says `MERGE` beside one. The limits are those of any coverage check: a line that ran was not necessarily checked, up to 20% may never have run (trivial statements that do run can pad the rest), and hostile code in the test run could forge the data.
+Only added lines count: a refactor that adds nothing executable (plain `//` comments, deletions) is not held. The gate job passes the reason (`REFACTOR_UNCOVERED` with its percentages, or `REFACTOR_UNMEASURED`) in the verdict file next to `proven: true`; `apply` renders it, and refuses a file that says `MERGE` beside one. The limits are those of any coverage check: a line that ran was not necessarily checked, up to 20% may never have run (trivial statements that do run can pad the rest), and hostile code can forge the data or just call itself on import, because it runs in the process that writes the data ([SECURITY.md](../SECURITY.md)).
 
 Before a feature or bugfix proof runs anything, each new test file is scanned for an assertion (`src/assertions.mjs`; JavaScript, TypeScript, Python and Go only). "Fails on base" is also true of a test that only imports the new module, so a file with no assertion, or only assertions on constants such as `assert.ok(true)`, is a weak proof (`RETRY`, reason `NO_ASSERTION`). The scan is text only and generous: anything that may be an assertion counts, and other languages are never flagged. It does not judge whether an assertion is about the change; a test that asserts something true but irrelevant still passes, which `proof.minDiffCoverage` narrows in Node repos. `apply` repeats the scan, so a verdict file cannot claim a proof without it.
 

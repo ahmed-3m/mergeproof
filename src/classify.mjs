@@ -2,13 +2,22 @@ import { matchesAny } from './glob.mjs';
 
 export const KINDS = Object.freeze(['feature', 'bugfix', 'refactor', 'docs', 'deps']);
 
-/** Sort changed paths into the buckets classification and proof work on. */
+// What a docs glob may call documentation: text, tables, styles and media. A glob
+// like `docs/**` also matches scripts, and green CI is all a docs change has to
+// prove, so every other file, one without an extension included, is source. So
+// is config and data: book.toml and mkdocs.yml can name commands a build runs.
+const INERT = /(?:\.(?:md|markdown|rst|txt|adoc|asciidoc|org|tex|bib|csv|tsv|css|scss|less|svg|puml|mmd|dot|drawio|po|pot|png|jpe?g|gif|webp|avif|ico|bmp|tiff?|pdf|woff2?|ttf|otf|eot|mp[34]|webm|mov|ogg|wav)|(?:^|\/)(?:CNAME|LICENSE|NOTICE|AUTHORS|\.nojekyll|\.gitkeep|\.gitignore))$/i;
+
+/**
+ * Sort changed paths into the buckets classification and proof work on. Only
+ * inert files under a docs glob are docs.
+ */
 export function bucketPaths(changedPaths, config) {
   const b = { tests: [], docs: [], manifests: [], source: [] };
   for (const p of changedPaths) {
     if (matchesAny(p, config.paths.manifests)) b.manifests.push(p);
     else if (matchesAny(p, config.paths.tests)) b.tests.push(p);
-    else if (matchesAny(p, config.paths.docs)) b.docs.push(p);
+    else if (matchesAny(p, config.paths.docs) && INERT.test(p)) b.docs.push(p);
     else b.source.push(p);
   }
   return b;
@@ -20,7 +29,7 @@ export function bucketPaths(changedPaths, config) {
  * reported by detectTampering.
  *
  *   any manifest or lockfile      → deps (never auto-merged, so bundling code with it can't sneak through)
- *   only docs                     → docs
+ *   only docs (inert files)       → docs
  *   source, no tests              → refactor
  *   source and tests              → feature, or bugfix when a maintainer labeled the linked issue as a bug
  *   tests only, or nothing        → null (no kind fits; the gate asks a human)

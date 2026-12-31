@@ -4,6 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, existsSync, readdirSync } from 'node:fs';
 import { dirname, relative, resolve, sep } from 'node:path';
+import { matchesAny } from '../src/glob.mjs';
 import { VERSION } from '../src/version.mjs';
 
 const PKG = JSON.parse(readFileSync(resolve('package.json'), 'utf8'));
@@ -101,7 +102,7 @@ const IMPORT_RE = /(?:\bimport|\bexport)\s[^'";]*?\bfrom\s*['"]([^'"]+)['"]|\bim
 
 const rel = (f) => relative(process.cwd(), f).split(sep).join('/');
 
-function importClosure(entry) {
+function importClosure(entry, { lazy = true } = {}) {
   const seen = new Set();
   const bare = [];
   const queue = [resolve(entry)];
@@ -111,6 +112,7 @@ function importClosure(entry) {
     seen.add(file);
     const source = readFileSync(file, 'utf8');
     for (const m of source.matchAll(IMPORT_RE)) {
+      if (m[3] && !lazy) continue;
       const spec = m[1] ?? m[2] ?? m[3];
       if (spec.startsWith('node:')) continue;
       if (spec.startsWith('.')) queue.push(resolve(dirname(file), spec));
@@ -130,3 +132,15 @@ for (const entry of ['src/commands/check.mjs', 'src/commands/apply.mjs', 'src/co
     assert.deepEqual(bare, [], 'only relative and node: imports');
   });
 }
+
+// An agent PR may not merge on its own when it touches code its verdict depends
+// on. The list in .mergeproof.json is explicit, so a new gate module fails here
+// until it is added.
+test('paths.humanOnly covers every module the gate loads', () => {
+  const { humanOnly } = JSON.parse(readFileSync(resolve('.mergeproof.json'), 'utf8')).paths;
+  // The CLI imports each command lazily, so only what it always loads is
+  // followed. sync writes the ledger that trust is read from.
+  const files = new Set(['scripts/check-release.mjs', ...importClosure('bin/mergeproof.mjs', { lazy: false }).files]);
+  for (const entry of ['src/commands/check.mjs', 'src/commands/apply.mjs', 'src/commands/sync.mjs']) for (const f of importClosure(entry).files) files.add(f);
+  assert.deepEqual([...files].filter((f) => !matchesAny(f, humanOnly)).sort(), []);
+});
