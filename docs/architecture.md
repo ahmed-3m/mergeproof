@@ -50,7 +50,7 @@ PR code runs inside the gate (the proof worktrees execute the PR's tests), so in
 | Changed paths | Kind |
 |---|---|
 | Any manifest or lockfile | `deps` |
-| Only docs: files `paths.docs` matches that are text, data, styles or media. Anything else there (`docs/tool.mjs`, `docs/Makefile`, `docs/index.html`, a file without an extension) is source | `docs` |
+| Only docs: files `paths.docs` matches that are text, tables (CSV), styles or media. Anything else there (`docs/tool.mjs`, `docs/Makefile`, `docs/index.html`, `docs/mkdocs.yml`, a file without an extension) is source | `docs` |
 | Source, no tests | `refactor` |
 | Source and tests | `feature`, or `bugfix` when the `--issue` has a label from `issueLabels.bugfix` |
 | Only tests, or nothing | none, so `HUMAN` |

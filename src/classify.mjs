@@ -2,10 +2,11 @@ import { matchesAny } from './glob.mjs';
 
 export const KINDS = Object.freeze(['feature', 'bugfix', 'refactor', 'docs', 'deps']);
 
-// What a docs glob may call documentation: text, data, styles and media. A glob
+// What a docs glob may call documentation: text, tables, styles and media. A glob
 // like `docs/**` also matches scripts, and green CI is all a docs change has to
-// prove, so every other file, one without an extension included, is source.
-const INERT = /(?:\.(?:md|markdown|rst|txt|adoc|asciidoc|org|tex|bib|csv|tsv|json|ya?ml|toml|xml|css|scss|less|svg|puml|mmd|dot|drawio|po|pot|png|jpe?g|gif|webp|avif|ico|bmp|tiff?|pdf|woff2?|ttf|otf|eot|mp[34]|webm|mov|ogg|wav)|(?:^|\/)(?:CNAME|LICENSE|NOTICE|AUTHORS|\.nojekyll|\.gitkeep|\.gitignore))$/i;
+// prove, so every other file, one without an extension included, is source. So
+// is config and data: book.toml and mkdocs.yml can name commands a build runs.
+const INERT = /(?:\.(?:md|markdown|rst|txt|adoc|asciidoc|org|tex|bib|csv|tsv|css|scss|less|svg|puml|mmd|dot|drawio|po|pot|png|jpe?g|gif|webp|avif|ico|bmp|tiff?|pdf|woff2?|ttf|otf|eot|mp[34]|webm|mov|ogg|wav)|(?:^|\/)(?:CNAME|LICENSE|NOTICE|AUTHORS|\.nojekyll|\.gitkeep|\.gitignore))$/i;
 
 /**
  * Sort changed paths into the buckets classification and proof work on. Only
